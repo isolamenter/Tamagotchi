@@ -10,6 +10,40 @@ from openai import AsyncOpenAI
 from dafeiyu.config import ROOT_DIR, AppConfig
 
 log = logging.getLogger("dafeiyu")
+NON_JSON_PREVIEW_CHARS = 200
+
+
+def _summarize_gemini_candidates(candidates: list) -> tuple[list[str], int, int, list[str]]:
+    """提取 Gemini 候选响应的结构元数据（part 类型、搜索 grounding 计数、finish_message）。"""
+    part_kinds: list[str] = []
+    search_queries = 0
+    grounding_chunks = 0
+    finish_messages: list[str] = []
+    for candidate in candidates:
+        finish_message = getattr(candidate, "finish_message", None)
+        if finish_message:
+            finish_messages.append(str(finish_message)[:NON_JSON_PREVIEW_CHARS])
+        grounding = getattr(candidate, "grounding_metadata", None)
+        if grounding:
+            search_queries += len(getattr(grounding, "web_search_queries", None) or ())
+            grounding_chunks += len(getattr(grounding, "grounding_chunks", None) or ())
+        content = getattr(candidate, "content", None)
+        for part in getattr(content, "parts", None) or ():
+            if getattr(part, "thought", False):
+                part_kinds.append("thought")
+            elif getattr(part, "function_call", None) is not None:
+                part_kinds.append("function_call")
+            elif getattr(part, "tool_call", None) is not None:
+                part_kinds.append("tool_call")
+            elif getattr(part, "executable_code", None) is not None:
+                part_kinds.append("executable_code")
+            elif getattr(part, "inline_data", None) is not None:
+                part_kinds.append("inline_data")
+            elif getattr(part, "text", None) is not None:
+                part_kinds.append("text")
+            else:
+                part_kinds.append("other")
+    return part_kinds, search_queries, grounding_chunks, finish_messages
 
 
 def _extract_json_text(text: str) -> tuple[str, str]:
@@ -227,7 +261,18 @@ class LLMClient:
         )
         if resp.choices[0].finish_reason == "length":
             raise RuntimeError("Model output exceeded token limit")
-        content, _ = _extract_json_text(resp.choices[0].message.content or "")
+        raw_text = (resp.choices[0].message.content or "").strip()
+        content, json_error = _extract_json_text(raw_text)
+        if json_error:
+            log.warning(
+                "openai non-json response model=%s finish_reason=%s chars=%d "
+                "json_error=%r preview=%r",
+                self.config.model_name,
+                resp.choices[0].finish_reason,
+                len(raw_text),
+                json_error,
+                raw_text[:NON_JSON_PREVIEW_CHARS],
+            )
         return content
 
     async def _gemini_chat(
@@ -269,12 +314,16 @@ class LLMClient:
                 message,
             )
             raise
-        content = (resp.text or "").strip()
+        raw_text = (resp.text or "").strip()
+        content = raw_text
         json_error = ""
         if json_mode:
-            content, json_error = _extract_json_text(content)
+            content, json_error = _extract_json_text(raw_text)
         candidates = resp.candidates or []
         finish_reasons = [candidate.finish_reason for candidate in candidates]
+        part_kinds, search_queries, grounding_chunks, finish_messages = (
+            _summarize_gemini_candidates(candidates)
+        )
         usage = resp.usage_metadata
         block_reason = resp.prompt_feedback.block_reason if resp.prompt_feedback else None
         abnormal = (
@@ -283,16 +332,22 @@ class LLMClient:
             or bool(block_reason)
             or any(reason != "STOP" for reason in finish_reasons)
         )
+        preview = raw_text[:NON_JSON_PREVIEW_CHARS] if json_error and raw_text else ""
         log.log(
             logging.WARNING if abnormal else logging.INFO,
             "gemini response model=%s response_id=%s web_search=%s finish_reasons=%s "
-            "block_reason=%s max_output_tokens=%d prompt_tokens=%s output_tokens=%s "
-            "thought_tokens=%s total_tokens=%s chars=%d json_error=%r",
+            "finish_messages=%s block_reason=%s part_kinds=%s search_queries=%d "
+            "grounding_chunks=%d max_output_tokens=%d prompt_tokens=%s output_tokens=%s "
+            "thought_tokens=%s total_tokens=%s chars=%d json_error=%r preview=%r",
             self.config.model_name,
             resp.response_id,
             web_search,
             finish_reasons,
+            finish_messages,
             block_reason,
+            part_kinds,
+            search_queries,
+            grounding_chunks,
             max_tokens,
             usage.prompt_token_count if usage else None,
             usage.candidates_token_count if usage else None,
@@ -300,6 +355,7 @@ class LLMClient:
             usage.total_token_count if usage else None,
             len(content),
             json_error,
+            preview,
         )
         return content
 

@@ -281,7 +281,7 @@ class GeminiSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "第二次仍非 JSON")
         self.assertEqual(generate.await_count, 2)
 
-    async def test_truncation_logs_finish_usage_and_json_error_without_content(self):
+    async def test_truncation_logs_finish_usage_json_error_and_capped_preview(self):
         response = '{"reply":"private response'
         llm, _ = self.make_client(
             SimpleNamespace(
@@ -315,10 +315,112 @@ class GeminiSearchTests(unittest.IsolatedAsyncioTestCase):
             "Unterminated string",
             "position=",
             "fixture-truncated",
+            "part_kinds=[]",
+            "search_queries=0",
+            "grounding_chunks=0",
+            "finish_messages=[]",
+            'preview=\'{"reply":"private response\'',
         ]:
             self.assertIn(value, logs)
-        self.assertNotIn("private response", logs)
         self.assertNotIn("private request", logs)
+
+    async def test_non_json_logs_candidate_metadata_and_truncates_preview(self):
+        response = ("A" * 210) + "TAIL_SHOULD_NOT_APPEAR"
+        llm, _ = self.make_client(
+            SimpleNamespace(
+                text=response,
+                candidates=[
+                    SimpleNamespace(
+                        finish_reason="STOP",
+                        finish_message="stop_msg",
+                        grounding_metadata=SimpleNamespace(
+                            web_search_queries=["q1"],
+                            grounding_chunks=[{}, {}],
+                        ),
+                        content=SimpleNamespace(
+                            parts=[
+                                SimpleNamespace(thought=True),
+                                SimpleNamespace(text=response),
+                            ]
+                        ),
+                    )
+                ],
+                usage_metadata=None,
+                prompt_feedback=None,
+                response_id="fixture-non-json",
+            )
+        )
+        with self.assertLogs("dafeiyu", level="WARNING") as captured:
+            result = await llm.chat_json(
+                [{"role": "user", "content": "private request"}],
+                max_tokens=350,
+                temperature=0.5,
+            )
+        self.assertEqual(result, response)
+        logs = "\n".join(captured.output)
+        for value in [
+            "part_kinds=['thought', 'text']",
+            "search_queries=1",
+            "grounding_chunks=2",
+            "finish_messages=['stop_msg']",
+            f"chars={len(response)}",
+            f"preview={'A' * 200!r}",
+        ]:
+            self.assertIn(value, logs)
+        self.assertNotIn("TAIL_SHOULD_NOT_APPEAR", logs)
+        self.assertNotIn("private request", logs)
+
+    async def test_valid_json_logs_empty_preview_without_response_content(self):
+        response = '{"reply_mode":"normal","reply":"秘密回复正文"}'
+        llm, _ = self.make_client(
+            SimpleNamespace(
+                text=response,
+                candidates=[SimpleNamespace(finish_reason="STOP")],
+                usage_metadata=None,
+                prompt_feedback=None,
+                response_id="fixture-ok",
+            )
+        )
+        with self.assertLogs("dafeiyu", level="INFO") as captured:
+            result = await llm.chat_json(
+                [{"role": "user", "content": "private request"}],
+                max_tokens=350,
+                temperature=0.5,
+            )
+        self.assertEqual(result, response)
+        logs = "\n".join(captured.output)
+        self.assertIn("preview=''", logs)
+        self.assertNotIn("秘密回复正文", logs)
+        self.assertNotIn("private request", logs)
+
+    async def test_openai_non_json_logs_capped_preview(self):
+        raw = ("X" * 210) + "TAIL_HIDDEN"
+
+        class Completions:
+            async def create(self, **_kwargs):
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            finish_reason="stop",
+                            message=SimpleNamespace(content=raw),
+                        )
+                    ]
+                )
+
+        llm = LLMClient.__new__(LLMClient)
+        llm.provider = "openai"
+        llm.config = typing.cast(typing.Any, SimpleNamespace(model_name="openai-test"))
+        llm.client = typing.cast(
+            typing.Any, SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+        )
+        with self.assertLogs("dafeiyu", level="WARNING") as captured:
+            result = await llm.chat_json([], max_tokens=128, temperature=0)
+        self.assertEqual(result, raw)
+        logs = "\n".join(captured.output)
+        self.assertIn("openai non-json response", logs)
+        self.assertIn(f"chars={len(raw)}", logs)
+        self.assertIn(f"preview={'X' * 200!r}", logs)
+        self.assertNotIn("TAIL_HIDDEN", logs)
 
     async def test_blocked_empty_response_logs_block_reason(self):
         llm, _ = self.make_client(

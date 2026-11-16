@@ -8,7 +8,7 @@ from dataclasses import replace
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext
 from dafeiyu.domain.reply import GeneratedReply
-from dafeiyu.integrations.llm_client import LLMClient
+from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS, LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
 from dafeiyu.repositories.system_repo import SystemRepository
@@ -276,8 +276,11 @@ class ReplyService:
                 if isinstance(exc, json.JSONDecodeError):
                     reason = (
                         f"{exc.msg}; line={exc.lineno} column={exc.colno} "
-                        f"position={exc.pos} chars={len(exc.doc)}"
+                        f"position={exc.pos} chars={len(exc.doc)} "
+                        f"preview={exc.doc[:NON_JSON_PREVIEW_CHARS]!r}"
                     )
+                elif str(exc):
+                    reason = str(exc)[:NON_JSON_PREVIEW_CHARS]
                 log.warning(
                     "reply generation failed conversation=%d error=%s reason=%r",
                     conversation_id,

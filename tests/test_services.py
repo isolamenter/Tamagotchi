@@ -152,9 +152,19 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("JSONDecodeError", logs)
         self.assertIn("Expecting value", logs)
         self.assertIn("line=1 column=1 position=0 chars=23", logs)
-        self.assertNotIn("internal malformed json", logs)
+        self.assertIn("preview='internal malformed json'", logs)
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
         self.assertNotIn("internal", rows[-1]["content"])
+
+    async def test_invalid_reply_contract_logs_reason_without_leaking_to_chat(self):
+        self.c.llm.responses.append('{"reply_mode":"normal"}')
+        with self.assertLogs("dafeiyu", level="WARNING") as captured:
+            await self.c.services.reply.handle_message_event(event("@_bot 你好"))
+        logs = "\n".join(captured.output)
+        self.assertIn("error=ValueError", logs)
+        self.assertIn("Invalid reply contract", logs)
+        rows = await self.c.message_repo.recent_messages(self.cid, 20)
+        self.assertEqual(rows[-1]["content"], self.c.config.fallback_replies["empty_llm"])
 
     async def test_text_failure_never_sends_meme_or_records_assistant(self):
         self.c.feishu.fail = "text"
