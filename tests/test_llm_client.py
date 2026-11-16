@@ -192,6 +192,95 @@ class GeminiSearchTests(unittest.IsolatedAsyncioTestCase):
         await llm.chat_json(messages, max_tokens=128, temperature=0)
         self.assertFalse(hasattr(generate.call_args.kwargs["config"], "tools"))
 
+    async def test_search_extracts_fenced_and_prose_wrapped_json_without_retry(self):
+        cases = [
+            '```json\n{"reply_mode":"normal","reply":"包起来的"}\n```',
+            '参考结果 [1]：\n{"reply_mode":"normal","reply":"带前缀的"}\n完毕',
+        ]
+        expected = [
+            '{"reply_mode":"normal","reply":"包起来的"}',
+            '{"reply_mode":"normal","reply":"带前缀的"}',
+        ]
+        for raw, want in zip(cases, expected, strict=True):
+            with self.subTest(raw=raw):
+                llm, generate = self.make_client(
+                    SimpleNamespace(
+                        text=raw,
+                        candidates=[SimpleNamespace(finish_reason="STOP")],
+                        usage_metadata=None,
+                        prompt_feedback=None,
+                        response_id="fixture-wrapped",
+                    )
+                )
+                result = await llm.chat_json(
+                    [{"role": "user", "content": "查一下"}],
+                    max_tokens=350,
+                    temperature=0.5,
+                    web_search=True,
+                )
+                self.assertEqual(result, want)
+                self.assertEqual(generate.await_count, 1)
+
+    async def test_search_non_json_retries_once_without_search(self):
+        fallback_json = '{"reply_mode":"normal","reply":"重试成功"}'
+        llm, generate = self.make_client(None)
+        generate.side_effect = [
+            SimpleNamespace(
+                text="今天天气晴朗，没有 JSON 格式 [1]",
+                candidates=[SimpleNamespace(finish_reason="STOP")],
+                usage_metadata=None,
+                prompt_feedback=None,
+                response_id="fixture-plain",
+            ),
+            SimpleNamespace(
+                text=fallback_json,
+                candidates=[SimpleNamespace(finish_reason="STOP")],
+                usage_metadata=None,
+                prompt_feedback=None,
+                response_id="fixture-retry",
+            ),
+        ]
+        with self.assertLogs("dafeiyu", level="WARNING") as captured:
+            result = await llm.chat_json(
+                [{"role": "user", "content": "今天天气怎么样"}],
+                max_tokens=350,
+                temperature=0.5,
+                web_search=True,
+            )
+        self.assertEqual(result, fallback_json)
+        self.assertEqual(generate.await_count, 2)
+        self.assertTrue(hasattr(generate.call_args_list[0].kwargs["config"], "tools"))
+        self.assertFalse(hasattr(generate.call_args_list[1].kwargs["config"], "tools"))
+        self.assertIn("retrying without web_search", "\n".join(captured.output))
+
+    async def test_search_non_json_stops_after_one_retry(self):
+        llm, generate = self.make_client(None)
+        generate.side_effect = [
+            SimpleNamespace(
+                text="第一次非 JSON",
+                candidates=[SimpleNamespace(finish_reason="STOP")],
+                usage_metadata=None,
+                prompt_feedback=None,
+                response_id="fixture-1",
+            ),
+            SimpleNamespace(
+                text="第二次仍非 JSON",
+                candidates=[SimpleNamespace(finish_reason="STOP")],
+                usage_metadata=None,
+                prompt_feedback=None,
+                response_id="fixture-2",
+            ),
+        ]
+        with self.assertLogs("dafeiyu", level="WARNING"):
+            result = await llm.chat_json(
+                [{"role": "user", "content": "你好"}],
+                max_tokens=350,
+                temperature=0.5,
+                web_search=True,
+            )
+        self.assertEqual(result, "第二次仍非 JSON")
+        self.assertEqual(generate.await_count, 2)
+
     async def test_truncation_logs_finish_usage_and_json_error_without_content(self):
         response = '{"reply":"private response'
         llm, _ = self.make_client(

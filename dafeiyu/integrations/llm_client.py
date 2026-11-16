@@ -12,6 +12,50 @@ from dafeiyu.config import ROOT_DIR, AppConfig
 log = logging.getLogger("dafeiyu")
 
 
+def _extract_json_text(text: str) -> tuple[str, str]:
+    """从模型输出中提取 JSON 对象文本；无法提取时返回原文与首个解码错误。"""
+    stripped = (text or "").strip()
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return stripped, ""
+    except json.JSONDecodeError as exc:
+        first_error = f"{exc.msg}; line={exc.lineno} column={exc.colno} position={exc.pos}"
+    else:
+        first_error = "Expected a JSON object"
+
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            inner = "\n".join(lines[1:-1]).strip()
+            try:
+                if isinstance(json.loads(inner), dict):
+                    return inner, ""
+            except json.JSONDecodeError:
+                pass
+
+    decoder = json.JSONDecoder()
+    idx = stripped.find("{")
+    while idx != -1:
+        try:
+            parsed, end = decoder.raw_decode(stripped, idx)
+        except json.JSONDecodeError:
+            idx = stripped.find("{", idx + 1)
+            continue
+        if isinstance(parsed, dict):
+            return stripped[idx:end], ""
+        idx = stripped.find("{", idx + 1)
+
+    return stripped, first_error
+
+
+def _is_json_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except json.JSONDecodeError:
+        return False
+
+
 def _to_gemini_contents(messages: list[dict]) -> tuple[str, list[dict]]:
     """把 OpenAI 风格 [{role, content}] 转成 Gemini 的 (system_instruction, contents)。
 
@@ -155,13 +199,25 @@ class LLMClient:
         if web_search and self.provider != "gemini":
             raise ValueError("Web search requires the Gemini provider")
         if self.provider == "gemini":
-            return await self._gemini_chat(
+            content = await self._gemini_chat(
                 messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 json_mode=True,
                 web_search=web_search,
             )
+            if web_search and not _is_json_object(content):
+                log.warning(
+                    "gemini web_search produced non-json output; retrying without web_search"
+                )
+                content = await self._gemini_chat(
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    json_mode=True,
+                    web_search=False,
+                )
+            return content
         resp = await self.client.chat.completions.create(
             model=self.config.model_name,
             messages=messages,
@@ -171,7 +227,8 @@ class LLMClient:
         )
         if resp.choices[0].finish_reason == "length":
             raise RuntimeError("Model output exceeded token limit")
-        return (resp.choices[0].message.content or "").strip()
+        content, _ = _extract_json_text(resp.choices[0].message.content or "")
+        return content
 
     async def _gemini_chat(
         self,
@@ -215,10 +272,7 @@ class LLMClient:
         content = (resp.text or "").strip()
         json_error = ""
         if json_mode:
-            try:
-                json.loads(content)
-            except json.JSONDecodeError as exc:
-                json_error = f"{exc.msg}; line={exc.lineno} column={exc.colno} position={exc.pos}"
+            content, json_error = _extract_json_text(content)
         candidates = resp.candidates or []
         finish_reasons = [candidate.finish_reason for candidate in candidates]
         usage = resp.usage_metadata
