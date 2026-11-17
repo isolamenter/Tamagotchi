@@ -7,6 +7,7 @@ import time
 
 from dafeiyu.domain.consolidation import PROMPT, validate_result
 from dafeiyu.domain.conversation import spoken_name
+from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS
 
 log = logging.getLogger("dafeiyu")
 
@@ -166,7 +167,10 @@ class ConsolidationService:
                 )
             except Exception as exc:
                 log.warning(
-                    "daily consolidation failed conversation=%d error=%s", cid, type(exc).__name__
+                    "daily consolidation failed conversation=%d error=%s reason=%r",
+                    cid,
+                    type(exc).__name__,
+                    str(exc)[:NON_JSON_PREVIEW_CHARS],
                 )
                 await self.identities.fail(cid, type(exc).__name__)
                 return False

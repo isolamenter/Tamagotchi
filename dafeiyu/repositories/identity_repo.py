@@ -362,6 +362,14 @@ class IdentityRepository:
                     ],
                     max_tokens=300,
                     temperature=0.0,
+                    response_schema={
+                        "type": "object",
+                        "properties": {
+                            "subject_ids": {"type": "array", "items": {"type": "string"}},
+                            "ambiguous": {"type": "boolean"},
+                        },
+                        "required": ["subject_ids", "ambiguous"],
+                    },
                 ),
                 timeout=timeout,
             )

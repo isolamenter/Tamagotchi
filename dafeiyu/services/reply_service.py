@@ -7,8 +7,8 @@ from dataclasses import replace
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext
-from dafeiyu.domain.reply import GeneratedReply
-from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS, LLMClient
+from dafeiyu.domain.reply import GeneratedReply, reply_json_schema
+from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS, ContentBlockedError, LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
 from dafeiyu.repositories.system_repo import SystemRepository
@@ -139,6 +139,8 @@ class ReplyService:
             max_tokens=self.config.reply_max_tokens,
             temperature=self.config.reply_temperature,
             web_search=web_search,
+            response_schema=reply_json_schema(),
+            search_prose_fallback=GeneratedReply.wrap_plain_text,
         )
         reply = replace(GeneratedReply.parse(content), example_ids=frozenset(example_ids))
         if reply.meme_tag:
@@ -287,7 +289,10 @@ class ReplyService:
                     type(exc).__name__,
                     reason,
                 )
-                reply = GeneratedReply(self.config.fallback_replies["empty_llm"], "reaction")
+                fallback_key = (
+                    "content_blocked" if isinstance(exc, ContentBlockedError) else "empty_llm"
+                )
+                reply = GeneratedReply(self.config.fallback_replies[fallback_key], "reaction")
         else:
             reply = GeneratedReply(self.config.fallback_replies[last.fallback], "reaction")
         if reply.meme_tag and len(items) != 1:

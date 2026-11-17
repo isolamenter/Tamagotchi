@@ -60,6 +60,24 @@ class DeliveryService:
                     self.config.meme_catalog.review_messages(tag, evidence, user, reply),
                     max_tokens=128,
                     temperature=0,
+                    response_schema={
+                        "type": "object",
+                        "properties": {
+                            "allow": {"type": "boolean"},
+                            "reason": {
+                                "type": "string",
+                                "enum": [
+                                    "matched",
+                                    "context_mismatch",
+                                    "target_mismatch",
+                                    "tone_mismatch",
+                                    "reply_mismatch",
+                                    "ambiguous",
+                                ],
+                            },
+                        },
+                        "required": ["allow", "reason"],
+                    },
                 ),
                 timeout=self.config.meme_review_timeout_sec,
             )

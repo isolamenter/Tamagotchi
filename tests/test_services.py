@@ -7,9 +7,11 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from dafeiyu.domain.reply import GeneratedReply
+from dafeiyu.integrations.llm_client import LLMClient
 from tests.helpers import container, event
 
 
@@ -165,6 +167,62 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Invalid reply contract", logs)
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
         self.assertEqual(rows[-1]["content"], self.c.config.fallback_replies["empty_llm"])
+
+    async def test_gemini_search_clean_prose_delivers_answer_while_block_falls_back(self):
+        llm = LLMClient.__new__(LLMClient)
+        llm.provider = "gemini"
+        llm.config = replace(
+            self.c.config,
+            llm_provider="gemini",
+            model_name="gemini-3.5-flash-lite",
+            gemini_api_key="fixture-secret",
+        )
+        generate = AsyncMock(
+            side_effect=[
+                SimpleNamespace(
+                    text="如果是第一次去或者师傅下手重的话，确实可能会有点疼。",
+                    candidates=[SimpleNamespace(finish_reason="STOP")],
+                    usage_metadata=None,
+                    prompt_feedback=None,
+                    response_id="search-prose",
+                ),
+            ]
+        )
+        llm._types = SimpleNamespace(
+            GenerateContentConfig=SimpleNamespace,
+            Tool=SimpleNamespace,
+            GoogleSearch=SimpleNamespace,
+        )
+        llm._genai = SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate))
+        )
+        self.c.services.reply.config = llm.config
+        self.c.services.reply.llm = llm
+        self.c.services.memory.identities = None
+        await self.c.services.reply.handle_message_event(event("@_bot 搓澡疼不疼"))
+        rows = await self.c.message_repo.recent_messages(self.cid, 20)
+        self.assertEqual(rows[-1]["content"], "如果是第一次去或者师傅下手重的话，确实可能会有点疼。")
+        self.assertEqual(generate.await_count, 1)
+
+        generate.reset_mock()
+        generate.side_effect = [
+            SimpleNamespace(
+                text=None,
+                candidates=None,
+                usage_metadata=None,
+                prompt_feedback=SimpleNamespace(block_reason="PROHIBITED_CONTENT"),
+                response_id="blocked-1",
+            )
+        ]
+        with self.assertLogs("dafeiyu", level="WARNING") as captured:
+            await self.c.services.reply.handle_message_event(event("@_bot 敏感话题", message_id="m2"))
+        self.assertIn("error=ContentBlockedError", "\n".join(captured.output))
+        rows = await self.c.message_repo.recent_messages(self.cid, 20)
+        self.assertEqual(rows[-1]["content"], self.c.config.fallback_replies["content_blocked"])
+        self.assertNotEqual(
+            self.c.config.fallback_replies["content_blocked"],
+            self.c.config.fallback_replies["empty_llm"],
+        )
 
     async def test_text_failure_never_sends_meme_or_records_assistant(self):
         self.c.feishu.fail = "text"

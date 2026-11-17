@@ -7,9 +7,9 @@ import time
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext
-from dafeiyu.domain.reply import GeneratedReply
+from dafeiyu.domain.reply import GeneratedReply, reply_json_schema
 from dafeiyu.domain.state import StateDomain
-from dafeiyu.integrations.llm_client import LLMClient
+from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS, LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
 from dafeiyu.repositories.system_repo import SystemRepository
@@ -20,6 +20,15 @@ from dafeiyu.services.observer_service import ObserverService
 from dafeiyu.services.style_service import StyleService
 
 log = logging.getLogger("dafeiyu")
+PARTICIPATION_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "should_speak": {"type": "boolean"},
+        "reason": {"type": "string"},
+        "topic": {"type": "string"},
+    },
+    "required": ["should_speak", "reason", "topic"],
+}
 
 
 class AutonomousService:
@@ -98,6 +107,7 @@ class AutonomousService:
                 messages,
                 max_tokens=max_tokens,
                 temperature=self.config.autonomous_temperature,
+                response_schema=reply_json_schema(include_image_prompt=True),
             )
         )
         return reply, frozenset(ids)
@@ -219,6 +229,7 @@ class AutonomousService:
                 ],
                 max_tokens=250,
                 temperature=0.3,
+                response_schema=PARTICIPATION_JSON_SCHEMA,
             )
         )
         if not isinstance(data, dict) or type(data.get("should_speak")) is not bool:
@@ -257,9 +268,10 @@ class AutonomousService:
             return decision
         except Exception as exc:
             log.warning(
-                "interjection evaluation failed conversation=%d error=%s",
+                "interjection evaluation failed conversation=%d error=%s reason=%r",
                 conversation_id,
                 type(exc).__name__,
+                str(exc)[:NON_JSON_PREVIEW_CHARS],
             )
             return None
 

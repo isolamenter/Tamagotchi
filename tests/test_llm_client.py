@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from dafeiyu.config import ROOT_DIR
-from dafeiyu.integrations.llm_client import LLMClient, _to_gemini_contents
+from dafeiyu.domain.reply import GeneratedReply, reply_json_schema
+from dafeiyu.integrations.llm_client import ContentBlockedError, LLMClient, _to_gemini_contents
 from tests.helpers import make_config
 
 
@@ -422,8 +423,8 @@ class GeminiSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"preview={'X' * 200!r}", logs)
         self.assertNotIn("TAIL_HIDDEN", logs)
 
-    async def test_blocked_empty_response_logs_block_reason(self):
-        llm, _ = self.make_client(
+    async def test_blocked_empty_response_logs_block_reason_without_retrying(self):
+        llm, generate = self.make_client(
             SimpleNamespace(
                 text=None,
                 candidates=None,
@@ -433,11 +434,83 @@ class GeminiSearchTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         with self.assertLogs("dafeiyu", level="WARNING") as captured:
-            self.assertEqual(await llm.chat_json([], max_tokens=1200, temperature=0.5), "")
+            with self.assertRaises(ContentBlockedError) as raised:
+                await llm.chat_json([], max_tokens=1200, temperature=0.5, web_search=True)
+        self.assertEqual(raised.exception.block_reason, "SAFETY")
+        self.assertEqual(generate.await_count, 1)
         logs = "\n".join(captured.output)
         self.assertIn("block_reason=SAFETY", logs)
         self.assertIn("chars=0", logs)
         self.assertIn("Expecting value", logs)
+
+    async def test_search_prose_fallback_accepts_clean_prose_and_retries_broken_json(self):
+        schema = reply_json_schema()
+        llm, generate = self.make_client(
+            SimpleNamespace(
+                text="今天降温了，记得多穿点外套。",
+                candidates=[SimpleNamespace(finish_reason="STOP")],
+                usage_metadata=None,
+                prompt_feedback=None,
+                response_id="fixture-prose",
+            )
+        )
+        result = await llm.chat_json(
+            [{"role": "user", "content": "天气怎么样"}],
+            max_tokens=350,
+            temperature=0.5,
+            web_search=True,
+            response_schema=schema,
+            search_prose_fallback=GeneratedReply.wrap_plain_text,
+        )
+        self.assertEqual(generate.await_count, 1)
+        self.assertFalse(hasattr(generate.call_args.kwargs["config"], "response_json_schema"))
+        parsed = GeneratedReply.parse(result)
+        self.assertEqual(parsed.text, "今天降温了，记得多穿点外套。")
+        self.assertEqual(parsed.mode, "normal")
+
+        llm.config = replace(
+            make_config(), model_name="gemini-3.5-flash-lite", gemini_api_key="fixture-secret"
+        )
+        retry_json = '{"reply_mode":"normal","reply":"重试成功","meme_tag":"","meme_evidence":""}'
+        for broken in ('{"reply":"半截', '```json\n{"reply":"半截', "带了 \"reply_mode\" 的残片"):
+            with self.subTest(broken=broken):
+                generate.reset_mock()
+                generate.side_effect = [
+                    SimpleNamespace(
+                        text=broken,
+                        candidates=[SimpleNamespace(finish_reason="STOP")],
+                        usage_metadata=None,
+                        prompt_feedback=None,
+                        response_id="fixture-broken",
+                    ),
+                    SimpleNamespace(
+                        text=retry_json,
+                        candidates=[SimpleNamespace(finish_reason="STOP")],
+                        usage_metadata=None,
+                        prompt_feedback=None,
+                        response_id="fixture-retry",
+                    ),
+                ]
+                with self.assertLogs("dafeiyu", level="WARNING"):
+                    retried = await llm.chat_json(
+                        [
+                            {
+                                "role": "system",
+                                "content": "输出 JSON\n" + llm.config.web_search_prompt,
+                            },
+                            {"role": "user", "content": "你好"},
+                        ],
+                        max_tokens=350,
+                        temperature=0.5,
+                        web_search=True,
+                        response_schema=schema,
+                        search_prose_fallback=GeneratedReply.wrap_plain_text,
+                    )
+                self.assertEqual(retried, retry_json)
+                self.assertEqual(generate.await_count, 2)
+                retry_cfg = generate.call_args_list[1].kwargs["config"]
+                self.assertEqual(retry_cfg.response_json_schema, schema)
+                self.assertNotIn(llm.config.web_search_prompt, retry_cfg.system_instruction)
 
     async def test_api_error_logs_status_and_redacts_key_then_propagates(self):
         llm, generate = self.make_client(None)

@@ -153,6 +153,7 @@ instruction = "大肥鱼收工后的碎碎念：从今天大家真正聊过的�
 non_text = "唔，这个我打不开……是表情包吗？"
 empty_text = "嗯？我在呢。"
 empty_llm = "呜，刚才卡住了，这次没能答上来。"
+content_blocked = "唔，这个话题好像不能聊呢，换个别的吧。"
 llm_error_template = "呜，我这边出错了，暂时答不上来。"
 name_learned = "记住啦，{name}。"
 

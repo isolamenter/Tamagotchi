@@ -4,6 +4,7 @@ import base64
 import json
 import logging
 import math
+from collections.abc import Callable
 
 from openai import AsyncOpenAI
 
@@ -11,6 +12,18 @@ from dafeiyu.config import ROOT_DIR, AppConfig
 
 log = logging.getLogger("dafeiyu")
 NON_JSON_PREVIEW_CHARS = 200
+_JSON_REPLY_MARKERS = ('"reply_mode"', '"reply"', '"meme_tag"', '"meme_evidence"')
+_BLOCKED_FINISH_REASONS = frozenset(
+    {"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "IMAGE_SAFETY"}
+)
+
+
+class ContentBlockedError(RuntimeError):
+    """Raised when Gemini blocks generation via prompt_feedback or finish_reason."""
+
+    def __init__(self, block_reason: str):
+        super().__init__(block_reason)
+        self.block_reason = block_reason
 
 
 def _summarize_gemini_candidates(candidates: list) -> tuple[list[str], int, int, list[str]]:
@@ -88,6 +101,36 @@ def _is_json_object(text: str) -> bool:
         return isinstance(json.loads(text), dict)
     except json.JSONDecodeError:
         return False
+
+
+def _is_clean_prose(raw_text: str, finish_reasons: list, block_reason: object) -> bool:
+    """Return True only when raw_text is complete natural-language prose without JSON fragments."""
+    stripped = (raw_text or "").strip()
+    if (
+        not stripped
+        or block_reason
+        or not finish_reasons
+        or any(reason != "STOP" for reason in finish_reasons)
+    ):
+        return False
+    if stripped.startswith(("{", "[", "```")):
+        return False
+    return not any(marker in stripped for marker in _JSON_REPLY_MARKERS)
+
+
+def _strip_system_snippet(messages: list[dict], snippet: str) -> list[dict]:
+    if not snippet:
+        return messages
+    cleaned = []
+    for msg in messages:
+        content = msg.get("content") or ""
+        if msg.get("role") == "system" and snippet in content:
+            updated = content.replace("\n" + snippet, "").replace(snippet, "").strip()
+            if updated:
+                cleaned.append({**msg, "content": updated})
+        else:
+            cleaned.append(msg)
+    return cleaned
 
 
 def _to_gemini_contents(messages: list[dict]) -> tuple[str, list[dict]]:
@@ -229,27 +272,36 @@ class LLMClient:
         max_tokens: int,
         temperature: float,
         web_search: bool = False,
+        response_schema: dict | None = None,
+        search_prose_fallback: Callable[[str], str] | None = None,
     ) -> str:
         if web_search and self.provider != "gemini":
             raise ValueError("Web search requires the Gemini provider")
         if self.provider == "gemini":
-            content = await self._gemini_chat(
+            content, clean_prose = await self._gemini_chat(
                 messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 json_mode=True,
                 web_search=web_search,
+                response_schema=None if web_search else response_schema,
             )
             if web_search and not _is_json_object(content):
+                if clean_prose and search_prose_fallback is not None:
+                    log.info("gemini web_search returned prose; accepting without retry")
+                    return search_prose_fallback(content)
                 log.warning(
                     "gemini web_search produced non-json output; retrying without web_search"
                 )
-                content = await self._gemini_chat(
-                    messages,
+                content, _ = await self._gemini_chat(
+                    _strip_system_snippet(
+                        messages, getattr(self.config, "web_search_prompt", "")
+                    ),
                     max_tokens=max_tokens,
                     temperature=temperature,
                     json_mode=True,
                     web_search=False,
+                    response_schema=response_schema,
                 )
             return content
         resp = await self.client.chat.completions.create(
@@ -283,7 +335,8 @@ class LLMClient:
         temperature: float,
         json_mode: bool,
         web_search: bool = False,
-    ) -> str:
+        response_schema: dict | None = None,
+    ) -> tuple[str, bool]:
         system_instruction, contents = _to_gemini_contents(messages)
         config_kwargs = {
             "temperature": temperature,
@@ -293,6 +346,8 @@ class LLMClient:
             config_kwargs["system_instruction"] = system_instruction
         if json_mode:
             config_kwargs["response_mime_type"] = "application/json"
+            if response_schema is not None and not web_search:
+                config_kwargs["response_json_schema"] = response_schema
         if web_search:
             config_kwargs["tools"] = [self._types.Tool(google_search=self._types.GoogleSearch())]
         try:
@@ -326,10 +381,14 @@ class LLMClient:
         )
         usage = resp.usage_metadata
         block_reason = resp.prompt_feedback.block_reason if resp.prompt_feedback else None
+        blocked_finish = next(
+            (reason for reason in finish_reasons if reason in _BLOCKED_FINISH_REASONS), None
+        )
+        effective_block = block_reason or (blocked_finish if not content else None)
         abnormal = (
             not content
             or bool(json_error)
-            or bool(block_reason)
+            or bool(effective_block)
             or any(reason != "STOP" for reason in finish_reasons)
         )
         preview = raw_text[:NON_JSON_PREVIEW_CHARS] if json_error and raw_text else ""
@@ -357,7 +416,9 @@ class LLMClient:
             json_error,
             preview,
         )
-        return content
+        if effective_block:
+            raise ContentBlockedError(str(effective_block))
+        return content, _is_clean_prose(raw_text, finish_reasons, effective_block)
 
     # 图片描述（读图）上限：caption 是给主对话看的摘要，不是正文，短而够用。
     caption_max_tokens = 150
