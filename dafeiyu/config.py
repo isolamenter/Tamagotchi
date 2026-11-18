@@ -221,6 +221,9 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
                 settings.get("consolidation", {}).get("max_output_tokens", 6000)
             ),
             "max_calls_per_day": int(settings.get("consolidation", {}).get("max_calls_per_day", 4)),
+            "initial_lookback_days": int(
+                settings.get("consolidation", {}).get("initial_lookback_days", 0)
+            ),
             "retry_sec": float(settings.get("consolidation", {}).get("retry_sec", 900)),
             "timeout_sec": float(settings.get("consolidation", {}).get("timeout_sec", 90)),
         },
@@ -295,6 +298,7 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     if (
         not 0 <= config.consolidation["hour"] < 24
         or not 16000 <= config.consolidation["max_context_chars"] <= 500000
+        or config.consolidation["initial_lookback_days"] < 0
         or any(
             config.consolidation[k] <= 0
             for k in (
@@ -311,7 +315,6 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         raise ValueError("Identity routing timeout must be in (0,30]")
     if not 0 < float(autonomous_config.get("fresh_activity_sec", 180)) <= 3600:
         raise ValueError("Fresh activity window must be in (0,3600]")
-    for key in ("scheduled_evaluation_timeout_sec", "scheduled_generation_timeout_sec"):
-        if not 0 < float(autonomous_config[key]) <= 300:
-            raise ValueError("Invalid scheduled timeout")
+    if not 0 < float(autonomous_config["scheduled_generation_timeout_sec"]) <= 300:
+        raise ValueError("Invalid scheduled timeout")
     return config

@@ -52,7 +52,10 @@ class DailySchedulingTests(unittest.IsolatedAsyncioTestCase):
 
     async def tick(self, now=None):
         now = self.now if now is None else now
-        with patch("dafeiyu.services.autonomous_service.time.time", return_value=now):
+        with (
+            patch("dafeiyu.services.autonomous_service.time.time", return_value=now),
+            patch("dafeiyu.services.scheduled_service.time.time", return_value=now),
+        ):
             return await self.auto.tick_conversation(self.cid, "schedule", now)
 
     async def test_no_events_means_no_model_and_no_outward_send(self):
@@ -74,14 +77,8 @@ class DailySchedulingTests(unittest.IsolatedAsyncioTestCase):
                 conn.execute("SELECT until_id FROM consolidation_state").fetchone()[0], 0
             )
 
-    async def test_configured_diary_window_preserved_but_requires_semantic_permission(self):
+    async def test_configured_diary_window_publishes_saved_diary_without_participation_call(self):
         await self.seed_diary()
-        await self.add()
-        self.c.llm.responses.extend(
-            [
-                '{"should_speak":true,"reason":"大家在回顾今天，可自然分享","topic":"今日回顾"}',
-            ]
-        )
         self.assertEqual(
             {e["kind"]: e["hour"] for e in self.c.config.scheduled_events},
             {"dream": 10, "diary": 19},
@@ -89,21 +86,18 @@ class DailySchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.tick())
         state = await self.c.conversation_repo.load_conversation_state(self.cid)
         self.assertEqual(state["last_diary_date"], "2026-10-26")
+        self.assertEqual(self.c.llm.calls, [])
         self.assertEqual(len([c for c in self.c.feishu.calls if c[0] == "card"]), 1)
         self.assertFalse(await self.tick(self.now + 600))
 
-    async def test_idle_skip_does_not_pretend_sent_and_fresh_activity_can_qualify_later(self):
-        await self.seed_diary()
+    async def test_unready_diary_does_not_pretend_sent_and_publishes_once_ready(self):
         self.assertFalse(await self.tick())
         state = await self.c.conversation_repo.load_conversation_state(self.cid)
         self.assertEqual(state["last_diary_date"], "")
-        await self.add(ts=self.now + 900)
-        self.c.llm.responses.extend(
-            [
-                '{"should_speak":true,"reason":"新讨论适合回顾","topic":"回顾"}',
-            ]
-        )
+        await self.seed_diary()
         self.assertTrue(await self.tick(self.now + 900))
+        state = await self.c.conversation_repo.load_conversation_state(self.cid)
+        self.assertEqual(state["last_diary_date"], "2026-10-26")
 
     async def test_negative_decision_is_persisted_across_restart_and_not_recharged(self):
         await self.add()
@@ -201,13 +195,20 @@ class DailySchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.llm.calls, [])
         self.assertEqual(self.c.feishu.calls, [])
 
-    async def test_dream_window_participation_checks_intended_dream_share(self):
+    async def test_dream_window_publishes_on_quiet_group_without_participation_decision(self):
         now = self.now - 9 * 3600  # 10:00 local
-        await self.add(ts=now)
-        self.c.llm.responses.append('{"should_speak":false}')
-        self.assertFalse(await self.tick(now))
+        self.c.llm.responses.append('{"reply_mode":"normal","reply":"梦到一座白饭山"}')
+        self.assertTrue(await self.tick(now))
         dream = next(e for e in self.c.config.scheduled_events if e["kind"] == "dream")
-        prompt = self.c.llm.calls[0][-1]["content"]
+        self.assertEqual(len(self.c.llm.calls), 1)
+        prompt = "\n".join(m["content"] for m in self.c.llm.calls[0])
         self.assertIn(dream["instruction"], prompt)
-        self.assertIn("只判断这项内容是否适合此刻发布", prompt)
-        self.assertFalse(self.c.feishu.calls)
+        self.assertEqual(len([c for c in self.c.feishu.calls if c[0] == "card"]), 1)
+
+    async def test_next_tick_delay_wakes_right_after_scheduled_hour(self):
+        # 09:55:00 local -> wakes at 10:00:01 local (301s), shorter than tick_interval_sec (600s).
+        before_dream = self.now - 9 * 3600 - 300
+        self.assertAlmostEqual(self.auto._next_tick_delay(before_dream), 301.0, places=3)
+        # 10:00:01 local -> next scheduled hour is 19:00, so regular tick_interval_sec (600s) applies.
+        just_after = self.now - 9 * 3600 + 1
+        self.assertAlmostEqual(self.auto._next_tick_delay(just_after), 600.0, places=3)

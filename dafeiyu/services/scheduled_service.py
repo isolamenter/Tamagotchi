@@ -70,19 +70,12 @@ class ScheduledService:
         if event["kind"] == "dream":
             # Bound expensive preparation without holding any conversation lock.
             async with self.dream_limit:
-                if automatic:
-                    state = await self.conversations.load_conversation_state(cid)
-                    _, fresh = await self.autonomous.fresh_activity(
-                        cid, state, job["until_id"], time.time()
-                    )
-                    if (
-                        not self._in_window(event, date, time.time())
-                        or self.runtime.chat_pending_messages.get(cid)
-                        or self.autonomous.cooling_down(state, time.time())
-                        or not fresh
-                    ):
-                        self._skip(cid, event["kind"], "preparation_admission_changed")
-                        return False
+                if automatic and (
+                    not self._in_window(event, date, time.time())
+                    or self.runtime.chat_pending_messages.get(cid)
+                ):
+                    self._skip(cid, event["kind"], "preparation_admission_changed")
+                    return False
                 await self._prepare_content(cid, event, date, job)
         else:
             await self._prepare_content(cid, event, date, job)
@@ -146,23 +139,19 @@ class ScheduledService:
         job["status"] = "ready"
         await self._save(cid, kind, job)
 
-    async def _deliver(self, cid, chat_id, event, date, job, *, mark_date, activity=None):
+    async def _deliver(self, cid, chat_id, event, date, job, *, mark_date, automatic=False):
         kind = event["kind"]
         # A crash after this durable guard must never cause an automatic duplicate.
         job["status"] = "sending"
         await self._save(cid, kind, job)
-        if activity is not None:
-            activity_ts = max(row["ts"] for row in activity)
-            fresh_sec = float(self.config.settings["autonomous"]["fresh_activity_sec"])
-            if (
-                self.runtime.chat_pending_messages.get(cid)
-                or not self._in_window(event, date, time.time())
-                or not 0 <= time.time() - activity_ts <= fresh_sec
-            ):
-                job["status"] = "ready"
-                await self._save(cid, kind, job)
-                self._skip(cid, kind, "admission_changed_before_send")
-                return None
+        if automatic and (
+            self.runtime.chat_pending_messages.get(cid)
+            or not self._in_window(event, date, time.time())
+        ):
+            job["status"] = "ready"
+            await self._save(cid, kind, job)
+            self._skip(cid, kind, "admission_changed_before_send")
+            return None
         try:
             result = await self.autonomous.send_reply(
                 cid,
@@ -187,8 +176,6 @@ class ScheduledService:
             job["status"] = "uncertain"
             await self._save(cid, kind, job)
             raise
-        if activity is not None:
-            job["until_id"] = max(row["id"] for row in activity)
         job["status"] = "sent" if mark_date else "ready"
         await self._save(cid, kind, job)
         log.info(
@@ -202,6 +189,8 @@ class ScheduledService:
             job = await self._load(cid, event["kind"], date)
             if job["status"] in {"sending", "uncertain"}:
                 raise ValueError("发送状态不明，请先核对群聊记录；停止重复发送")
+            if not mark_date:
+                job["last_attempt"] = time.time()
             await self.autonomous.observer.flush_observer_buffer(cid)
             await self._prepare(cid, event, date, job)
             async with self.runtime.chat_lock(cid):
@@ -232,36 +221,13 @@ class ScheduledService:
             state = await self.conversations.load_conversation_state(cid)
             if self.runtime.chat_pending_messages.get(cid) or self.runtime.chat_lock(cid).locked():
                 return self._skip(cid, kind, "direct_reply_busy")
-            if self.autonomous.cooling_down(state, time.time()):
-                return self._skip(cid, kind, "cooldown")
             if time.time() - job["last_attempt"] < 60:
                 return self._skip(cid, kind, "backoff")
+            direct_reply_ts = state["last_reply_ts"]
             await self.autonomous.observer.flush_observer_buffer(cid)
-            rows, fresh = await self.autonomous.fresh_activity(
-                cid, state, job["until_id"], time.time()
-            )
-            if not fresh:
-                self._skip(cid, kind, "no_fresh_activity")
-                return False, False
             job["last_attempt"] = time.time()
             await self._save(cid, kind, job)
-            context = (
-                ("日记：" + diary["text"])
-                if diary
-                else ("梦境分享：" + (job.get("text") or event["instruction"]))
-            )
             try:
-                decision = await asyncio.wait_for(
-                    self.autonomous.participation_decision(rows, state, scheduled_context=context),
-                    timeout=self.config.settings["autonomous"]["scheduled_evaluation_timeout_sec"],
-                )
-                if decision is None:
-                    job["until_id"] = max(r["id"] for r in fresh)
-                    await self._save(cid, kind, job)
-                    self._skip(cid, kind, "participation_denied")
-                    return False, False
-                approved_activity = (state["last_reply_ts"], state["last_proactive_ts"])
-                job["topic"] = decision[1]
                 if not self._in_window(event, date, time.time()):
                     return self._skip(cid, kind, "window_closed")
                 if self.runtime.chat_pending_messages.get(cid):
@@ -279,19 +245,12 @@ class ScheduledService:
                     state = await self.conversations.load_conversation_state(cid)
                     if not self._in_window(event, date, time.time()):
                         return self._skip(cid, kind, "window_closed")
-                    if (state["last_reply_ts"], state["last_proactive_ts"]) != approved_activity:
+                    if state["last_reply_ts"] != direct_reply_ts:
                         return self._skip(cid, kind, "conversation_changed")
                     if state[event["state_key"]] == date:
                         return self._skip(cid, kind, "already_sent")
                     if self.runtime.chat_pending_messages.get(cid):
                         return self._skip(cid, kind, "direct_reply_pending")
-                    if self.autonomous.cooling_down(state, time.time()):
-                        return self._skip(cid, kind, "cooldown")
-                    _, fresh = await self.autonomous.fresh_activity(
-                        cid, state, job["until_id"], time.time()
-                    )
-                    if not fresh:
-                        return self._skip(cid, kind, "activity_expired")
                     result = await self._deliver(
                         cid,
                         chat_id,
@@ -299,7 +258,7 @@ class ScheduledService:
                         date,
                         job,
                         mark_date=True,
-                        activity=fresh,
+                        automatic=True,
                     )
                     return True, result is not None
             except Exception as exc:

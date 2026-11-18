@@ -289,7 +289,13 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         )
         service = self.c.services.consolidation
         service.config = replace(
-            self.c.config, consolidation={**self.c.config.consolidation, "hour": 0, "retry_sec": 0}
+            self.c.config,
+            consolidation={
+                **self.c.config.consolidation,
+                "hour": 0,
+                "retry_sec": 0,
+                "initial_lookback_days": 0,
+            },
         )
         card = {
             "kind": "reality",

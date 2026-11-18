@@ -33,6 +33,7 @@ class DailyIdentityTests(unittest.IsolatedAsyncioTestCase):
                 "retry_sec": 0,
                 "max_calls_per_day": 50,
                 "max_context_chars": 16000,
+                "initial_lookback_days": 0,
                 **options,
             },
         )

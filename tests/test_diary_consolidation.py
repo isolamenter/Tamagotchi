@@ -158,15 +158,14 @@ class DiaryConsolidationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await restarted.runtime.close()
 
-    async def test_auto_publication_needs_only_participation_call_and_marks_after_send(self):
+    async def test_auto_publication_needs_no_extra_model_call_and_marks_after_send(self):
         mid = await self.add()
         self.assertTrue(await self.consolidate(self.draft(mid)))
-        self.c.llm.responses.append('{"should_speak":true,"reason":"适合回顾","topic":"茶"}')
         auto = self.c.services.autonomous
         with patch("dafeiyu.services.autonomous_service.time.time", return_value=NOW):
             self.assertTrue(await auto.tick_conversation(self.cid, "diary-fixture", NOW))
             self.assertFalse(await auto.tick_conversation(self.cid, "diary-fixture", NOW))
-        self.assertEqual(len(self.c.llm.calls), 2)  # one consolidation, one participation decision
+        self.assertEqual(len(self.c.llm.calls), 1)  # consolidation only, no participation call
         state = await self.c.conversation_repo.load_conversation_state(self.cid)
         self.assertEqual(state["last_diary_date"], DATE)
         self.assertEqual(len([x for x in self.c.feishu.calls if x[0] == "card"]), 1)
@@ -245,15 +244,43 @@ class DiaryConsolidationTests(unittest.IsolatedAsyncioTestCase):
         with self.c.db.connect() as conn:
             self.assertIsNone(conn.execute("SELECT * FROM consolidation_state").fetchone())
 
-    async def test_diary_participation_checks_saved_content_instead_of_ordinary_interjection(self):
-        mid = await self.add()
-        self.assertTrue(await self.consolidate(self.draft(mid)))
-        self.c.llm.responses.append('{"should_speak":false}')
-        with patch("dafeiyu.services.autonomous_service.time.time", return_value=NOW):
-            self.assertFalse(
-                await self.c.services.autonomous.tick_conversation(self.cid, "diary-fixture", NOW)
+    async def test_backlog_only_batch_disables_diary_prompt_and_skips_ancient_history(self):
+        old_mid = await self.add("很久以前的聊天", ts=NOW - 5 * 86400)
+        pre_cycle_mid = await self.add("昨天整理前的聊天", ts=NOW - 86400)
+        last_night_mid = await self.add("昨晚七点后的聊天", ts=NOW - 86400 + 3600)
+        today_mid = await self.add("今天的好事")
+        self.daily.config = replace(
+            self.daily.config,
+            consolidation={
+                **self.daily.config.consolidation,
+                "max_messages": 10,
+                "initial_lookback_days": 2,
+            },
+        )
+        # Pre-cycle message (<= yesterday 19:00) stays in its own batch with diary_enabled=False.
+        self.assertTrue(await self.consolidate(now=NOW))
+        first_call = self.c.llm.calls[0]
+        self.assertNotIn("【日记写作要求】", first_call[0]["content"])
+        first_req = json.loads(first_call[-1]["content"])
+        self.assertFalse(first_req["diary_enabled"])
+        self.assertEqual([e["id"] for e in first_req["events"]], [pre_cycle_mid])
+        self.assertNotEqual(old_mid, first_req["events"][0]["id"])
+        # Second batch combines post-19:00 last night + today with both marked diary_eligible=True.
+        self.assertTrue(await self.consolidate(self.draft(today_mid, quote="今天的好事"), now=NOW + 1))
+        second_call = self.c.llm.calls[1]
+        self.assertIn("【日记写作要求】", second_call[0]["content"])
+        second_req = json.loads(second_call[-1]["content"])
+        self.assertTrue(second_req["diary_enabled"])
+        self.assertEqual([e["id"] for e in second_req["events"]], [last_night_mid, today_mid])
+        self.assertTrue(all(e["diary_eligible"] for e in second_req["events"]))
+        self.assertIsNotNone(await self.daily.identities.diary(self.cid, DATE))
+        # Publishing 2 hours after 19:00 (21:00 local) still succeeds inside the extended window.
+        with (
+            patch("dafeiyu.services.autonomous_service.time.time", return_value=NOW + 7200),
+            patch("dafeiyu.services.scheduled_service.time.time", return_value=NOW + 7200),
+        ):
+            self.assertTrue(
+                await self.c.services.autonomous.tick_conversation(self.cid, "diary-fixture", NOW + 7200)
             )
-        prompt = self.c.llm.calls[1][-1]["content"]
-        self.assertIn(self.draft(mid)["text"], prompt)
-        self.assertIn("只判断这项内容是否适合此刻发布", prompt)
-        self.assertFalse(self.c.feishu.calls)
+        state = await self.c.conversation_repo.load_conversation_state(self.cid)
+        self.assertEqual(state["last_diary_date"], DATE)

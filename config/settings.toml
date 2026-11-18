@@ -63,10 +63,9 @@ unanswered_cooldown_sec = 1800
 timezone_offset_hours = 8.0
 # 周末静默（用于控制主动事件是否在周末发送）
 quiet_weekends = false
-# 梦境/日记窗口补发宽限（秒）
-scheduled_grace_sec = 3600
-# 定时内容评估与正文准备超时；生图另受 card.image_timeout_sec 限制。
-scheduled_evaluation_timeout_sec = 15
+# 梦境/日记窗口补发宽限（秒）——5 小时（10:00-15:00 / 19:00-24:00），确保多批次整理完成后仍能当天发出
+scheduled_grace_sec = 18000
+# 定时内容正文准备超时；生图另受 card.image_timeout_sec 限制。
 scheduled_generation_timeout_sec = 90
 # 触发主动发言评估所需的最少新人类旁听消息数
 proactive_min_new_msgs = 1
@@ -88,10 +87,12 @@ image_timeout_sec = 120
 # 每日整理同时产出记忆与日记草稿；无新消息不调用，整理本身不发消息。
 enabled = true
 hour = 19
-max_messages = 300
+max_messages = 500
 max_context_chars = 64000
 max_output_tokens = 6000
-max_calls_per_day = 4
+max_calls_per_day = 12
+# 首次启用时跳过超过这么天的历史积压，只整理近期与当天消息（0 表示不限）。
+initial_lookback_days = 2
 # 失败/中断的退避；成功批次可在下一次心跳继续。
 retry_sec = 900
 timeout_sec = 90

@@ -187,9 +187,7 @@ class AutonomousService:
         ]
         return rows, fresh if len(fresh) >= self.config.proactive_min_new_msgs else []
 
-    async def participation_decision(
-        self, rows: list[dict], state: dict, *, scheduled_context: str = ""
-    ) -> tuple[str, str] | None:
+    async def participation_decision(self, rows: list[dict], state: dict) -> tuple[str, str] | None:
         lines = [
             self.context.wrap_user(
                 r["content"],
@@ -217,13 +215,6 @@ class AutonomousService:
                         + state["last_proactive_topic"]
                         + "\n上次主动话题是否已被人回应："
                         + str(state["last_proactive_answered"])
-                        + (
-                            "\n【本次拟发布的定时内容】\n"
-                            + scheduled_context
-                            + "\n只判断这项内容是否适合此刻发布；适合普通接话不代表适合发布它。"
-                            if scheduled_context
-                            else ""
-                        )
                         + "\n若上次未获回应，避免语义重复；不要只比话题字面。只有新消息提供自然参与价值才说话。",
                     },
                 ],
@@ -364,9 +355,23 @@ class AutonomousService:
                     type(exc).__name__,
                 )
 
+    def _next_tick_delay(self, now: float | None = None) -> float:
+        now = time.time() if now is None else now
+        sec_of_day = (now + self.config.proactive_tz_offset_hours * 3600) % 86400
+        hours = {event["hour"] for event in self.config.scheduled_events}
+        if self.config.consolidation["enabled"]:
+            hours.add(self.config.consolidation["hour"])
+        deltas = [float(self.config.tick_interval_sec)]
+        for hour in hours:
+            delta = hour * 3600 + 1.0 - sec_of_day
+            if delta <= 0:
+                delta += 86400.0
+            deltas.append(delta)
+        return max(1.0, min(deltas))
+
     async def run_loop(self) -> None:
         while True:
-            await asyncio.sleep(self.config.tick_interval_sec)
+            await asyncio.sleep(self._next_tick_delay())
             try:
                 await self.tick_all_conversations()
             except Exception as exc:

@@ -17,7 +17,16 @@ class IdentityRepository:
     def __init__(self, db: Database):
         self.db = db
 
-    async def begin_attempt(self, cid: int, date: str, now: float, budget: int, retry: float):
+    async def begin_attempt(
+        self,
+        cid: int,
+        date: str,
+        now: float,
+        budget: int,
+        retry: float,
+        *,
+        initial_lookback_days: int = 0,
+    ):
         def write():
             with self.db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
@@ -30,6 +39,17 @@ class IdentityRepository:
                         "SELECT * FROM consolidation_state WHERE conversation_id=?", (cid,)
                     ).fetchone()
                 )
+                if initial_lookback_days > 0 and state["until_id"] == 0 and state["last_success"] == 0:
+                    cutoff_id = conn.execute(
+                        f"SELECT COALESCE(MAX(id),0) FROM messages WHERE conversation_id=? AND {HUMAN_SOURCES} AND ts<?",
+                        (cid, now - initial_lookback_days * 86400),
+                    ).fetchone()[0]
+                    if cutoff_id > 0:
+                        state["until_id"] = cutoff_id
+                        conn.execute(
+                            "UPDATE consolidation_state SET until_id=? WHERE conversation_id=?",
+                            (cutoff_id, cid),
+                        )
                 if state["run_date"] != date:
                     state.update(
                         run_date=date,

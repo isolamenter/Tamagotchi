@@ -52,13 +52,12 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.auto.config = self.scheduled.config = config
 
     async def test_event_path_prioritizes_dream_and_updates_shared_state(self):
-        mid = await self.add()
-        self.c.llm.responses.extend([YES, DREAM])
+        await self.add()
+        self.c.llm.responses.append(DREAM)
         self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         state = await self.c.conversation_repo.load_conversation_state(self.cid)
         self.assertEqual(state["last_dream_date"], self.date)
-        self.assertEqual((await self.job())["until_id"], mid)
-        self.assertEqual(state["last_proactive_topic"], "这次的梦境")
+        self.assertEqual(state["last_proactive_topic"], "梦境")
         self.assertFalse(state["last_proactive_answered"])
         self.assertTrue(self.auto.cooling_down(state, self.now + 601))
         rows = await self.c.message_repo.recent_messages(self.cid, 10)
@@ -73,20 +72,19 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.c.llm.responses.append(NO)
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.now += 120
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
-        self.assertEqual(len(self.c.llm.calls), 3)
+        self.assertEqual(len(self.c.llm.calls), 2)
 
-    async def test_dream_rejection_does_not_consume_ordinary_activity(self):
-        mid = await self.add()
-        self.c.llm.responses.append(NO)
-        self.assertEqual(
-            await self.scheduled.maybe_publish(self.cid, "chat-fixture"), (False, False)
+    async def test_proactive_cooldown_does_not_delay_dream(self):
+        await self.c.conversation_repo.mutate_state(
+            self.cid,
+            lambda s: {**s, "last_proactive_ts": self.now - 10, "last_proactive_answered": False},
         )
-        self.assertEqual((await self.job())["until_id"], mid)
-        self.c.llm.responses.append(YES)
-        state = await self.c.conversation_repo.load_conversation_state(self.cid)
-        self.assertIsNotNone(await self.auto.evaluate_proactive_speaking(self.cid, state))
+        self.c.llm.responses.append(DREAM)
+        self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
+        rows = await self.c.message_repo.recent_messages(self.cid, 10)
+        self.assertEqual(rows[-1]["source"], "dream")
 
     async def test_unready_diary_ordinary_rejection_does_not_consume_finished_diary(self):
         self.now += 9 * 3600
@@ -100,44 +98,40 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.now += 65
-        self.c.llm.responses.append(YES)
         self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
-        self.assertEqual(len(self.c.llm.calls), 2)
+        self.assertEqual(len(self.c.llm.calls), 1)
 
     async def test_generation_failure_retains_activity_for_retry(self):
         await self.add()
-        self.c.llm.responses.extend([YES, "bad-json"])
+        self.c.llm.responses.append("bad-json")
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
-        self.assertEqual((await self.job())["until_id"], 0)
         self.now += 30
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
-        self.assertEqual(len(self.c.llm.calls), 2)
+        self.assertEqual(len(self.c.llm.calls), 1)
         self.now += 35
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
 
     async def test_explicit_send_rejection_retries_saved_dream_after_restart(self):
         await self.add()
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         self.c.feishu.fail = "card"
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.assertEqual((await self.job())["status"], "ready")
-        self.assertEqual((await self.job())["until_id"], 0)
         restarted = container(self.path)
         try:
             self.now += 65
-            restarted.llm.responses.append(YES)
             self.assertTrue(
                 await restarted.services.autonomous.maybe_interject(self.cid, "chat-fixture")
             )
-            self.assertEqual(len(restarted.llm.calls), 1)  # Participation only, no regeneration.
+            self.assertEqual(len(restarted.llm.calls), 0)  # Saved dream reused, no regeneration.
             self.assertEqual(restarted.feishu.calls[0][1], "chat-fixture")
         finally:
             await restarted.runtime.close()
 
     async def test_unknown_send_result_blocks_auto_and_manual_replay_after_restart(self):
         await self.add()
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         self.c.feishu.send_card = AsyncMock(side_effect=TimeoutError)
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.assertEqual((await self.job())["status"], "uncertain")
@@ -165,7 +159,7 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_record_failure_after_physical_send_never_repeats_card(self):
         await self.add()
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         with patch.object(self.c.message_repo, "append_message", AsyncMock(side_effect=OSError)):
             self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.assertEqual((await self.job())["status"], "uncertain")
@@ -174,19 +168,12 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.assertEqual(sum(c[0] == "card" for c in self.c.feishu.calls), 1)
 
-    async def test_pending_direct_message_during_decision_prevents_generation(self):
-        await self.add()
-
-        async def decision(*args, **kwargs):
-            self.c.runtime.chat_pending_messages[self.cid] = [object()]
-            return YES
-
-        self.c.llm.chat_json = decision
+    async def test_pending_direct_message_prevents_dream_generation(self):
+        self.c.runtime.chat_pending_messages[self.cid] = [object()]
         self.auto.prepare_reply = AsyncMock()
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.auto.prepare_reply.assert_not_awaited()
         self.assertEqual(self.c.feishu.calls, [])
-        self.assertEqual((await self.job())["until_id"], 0)
 
     async def test_direct_reply_can_finish_during_dream_generation(self):
         await self.add()
@@ -200,7 +187,7 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
 
         self.auto.prepare_reply = prepare
         self.c.services.memory.identities.resolve_subjects = AsyncMock(return_value=({"alice"}, ""))
-        self.c.llm.responses.extend([YES, '{"reply_mode":"normal","reply":"先回答你"}', DREAM])
+        self.c.llm.responses.extend(['{"reply_mode":"normal","reply":"先回答你"}', DREAM])
         task = asyncio.create_task(self.auto.maybe_interject(self.cid, "chat-fixture"))
         try:
             await asyncio.wait_for(started.wait(), 1)
@@ -227,7 +214,7 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         self.c.llm.generate_image = hang
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         task = asyncio.create_task(self.auto.maybe_interject(self.cid, "chat-fixture"))
         await asyncio.wait_for(started.wait(), 1)
         self.assertFalse(self.c.runtime.chat_lock(self.cid).locked())
@@ -238,31 +225,22 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         restarted = container(self.path)
         try:
             self.now += 65
-            restarted.llm.responses.append(YES)
             self.assertTrue(
                 await restarted.services.autonomous.maybe_interject(self.cid, "chat-fixture")
             )
-            self.assertEqual(len(restarted.llm.calls), 1)
+            self.assertEqual(len(restarted.llm.calls), 0)
         finally:
             await restarted.runtime.close()
 
-    async def test_expired_window_after_decision_prevents_generation(self):
-        self.now += 3590
-        await self.add()
-
-        async def decision(*args, **kwargs):
-            self.now += 120
-            return YES
-
-        self.c.llm.chat_json = decision
+    async def test_expired_window_prevents_generation(self):
+        self.now += self.c.config.scheduled_grace_sec + 1
         self.auto.prepare_reply = AsyncMock()
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.auto.prepare_reply.assert_not_awaited()
         self.assertEqual(self.c.feishu.calls, [])
 
-    async def test_window_and_activity_rechecked_after_image(self):
-        self.now += 3590
-        await self.add()
+    async def test_window_rechecked_after_image(self):
+        self.now += self.c.config.scheduled_grace_sec - 10
         self.enable_images()
 
         async def image(*args):
@@ -270,29 +248,16 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
             return b"fake-image"
 
         self.c.llm.generate_image = image
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.assertEqual([c[0] for c in self.c.feishu.calls], ["upload"])
-        self.assertEqual((await self.job())["status"], "ready")
-
-    async def test_activity_expiration_after_generation_prevents_send(self):
-        await self.add()
-
-        async def prepare(*args, **kwargs):
-            self.now += 181
-            return GeneratedReply("已准备的梦", "normal"), frozenset()
-
-        self.auto.prepare_reply = prepare
-        self.c.llm.responses.append(YES)
-        self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
-        self.assertEqual(self.c.feishu.calls, [])
         self.assertEqual((await self.job())["status"], "ready")
 
     async def test_disabling_cards_skips_image_model_and_upload(self):
         await self.add()
         self.enable_images(card=False)
         self.c.llm.generate_image = AsyncMock(return_value=b"unused")
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.c.llm.generate_image.assert_not_awaited()
         self.assertEqual([c[0] for c in self.c.feishu.calls], ["text"])
@@ -301,7 +266,7 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         await self.add()
         self.enable_images()
         self.c.llm.generate_image = AsyncMock(side_effect=TimeoutError)
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         card = self.c.feishu.calls[-1][2]
         self.assertEqual(len(card["elements"]), 1)
@@ -316,7 +281,6 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
             return GeneratedReply("一场梦", "normal"), frozenset()
 
         self.auto.prepare_reply = prepare
-        self.c.llm.responses.append(YES)
         task = asyncio.create_task(self.auto.maybe_interject(self.cid, "chat-fixture"))
         try:
             await asyncio.wait_for(started.wait(), 1)
@@ -390,42 +354,9 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["last_diary_date"], self.date)
         self.assertEqual(sum(c[0] == "card" for c in self.c.feishu.calls), 1)
 
-    async def test_evaluation_timeout_does_not_consume_activity(self):
-        await self.add()
-        self.scheduled.config = replace(
-            self.c.config,
-            settings={
-                **self.c.config.settings,
-                "autonomous": {
-                    **self.c.config.settings["autonomous"],
-                    "scheduled_evaluation_timeout_sec": 0.01,
-                },
-            },
-        )
-        cancelled = asyncio.Event()
-
-        async def hang(*args, **kwargs):
-            try:
-                await asyncio.Event().wait()
-            finally:
-                cancelled.set()
-
-        self.auto.participation_decision = hang
-        self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
-        self.assertTrue(cancelled.is_set())
-        self.assertEqual((await self.job())["until_id"], 0)
-
-    async def test_denied_dream_can_still_allow_ordinary_conversation(self):
-        await self.add()
-        self.c.llm.responses.extend([NO, YES, '{"reply_mode":"normal","reply":"接着聊这件事"}'])
-        self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
-        rows = await self.c.message_repo.recent_messages(self.cid, 10)
-        self.assertEqual(rows[-1]["source"], "proactive")
-        self.assertEqual((await self.job())["status"], "pending")
-
     async def test_pending_message_during_send_guard_write_prevents_network_send(self):
         await self.add()
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         save = self.scheduled._save
 
         async def inject(cid, kind, job):
@@ -440,13 +371,12 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.c.runtime.chat_pending_messages.clear()
         self.scheduled._save = save
         self.now += 65
-        self.c.llm.responses.append(YES)
         self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
-        self.assertEqual(len(self.c.llm.calls), 3)
+        self.assertEqual(len(self.c.llm.calls), 1)
 
     async def test_durable_guard_write_failure_never_starts_remote_send(self):
         await self.add()
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         save = self.scheduled._save
 
         async def fail_guard(cid, kind, job):
@@ -461,7 +391,7 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancellation_during_send_retains_unknown_guard_and_releases_lock(self):
         await self.add()
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         started = asyncio.Event()
 
         async def send(*args):
@@ -485,7 +415,6 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cross_day_during_preparation_does_not_send_yesterdays_content(self):
         await self.add()
-        self.c.llm.responses.append(YES)
 
         async def prepare(*args, **kwargs):
             self.now += 86400
@@ -511,7 +440,6 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
                 },
             },
         )
-        self.c.llm.responses.append(YES)
         original = self.auto.prepare_reply
 
         async def hang(*args, **kwargs):
@@ -520,10 +448,9 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.auto.prepare_reply = hang
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.assertFalse(self.scheduled.dream_limit.locked())
-        self.assertEqual((await self.job())["until_id"], 0)
         self.auto.prepare_reply = original
         self.now += 65
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
 
     async def test_reply_timeout_does_not_limit_scheduled_preparation(self):
@@ -537,14 +464,13 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
             return await original(*args, **kwargs)
 
         self.c.llm.chat_json = slow
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         rows = await self.c.message_repo.recent_messages(self.cid, 10)
         self.assertEqual(rows[-1]["source"], "dream")
 
     async def test_dream_waiting_for_preparation_slot_rechecks_window(self):
         await self.add()
-        self.c.llm.responses.append(YES)
         self.auto.prepare_reply = AsyncMock()
         started = asyncio.Event()
         prepare = self.scheduled._prepare
@@ -558,21 +484,12 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         task = asyncio.create_task(self.auto.maybe_interject(self.cid, "chat-fixture"))
         try:
             await asyncio.wait_for(started.wait(), 1)
-            self.now += 3601
+            self.now += self.c.config.scheduled_grace_sec + 1
         finally:
             self.scheduled.dream_limit.release()
         self.assertFalse(await task)
         self.auto.prepare_reply.assert_not_awaited()
         self.assertEqual(self.c.feishu.calls, [])
-
-    async def test_invalid_positive_decision_does_not_advance_either_watermark(self):
-        await self.add()
-        self.c.llm.responses.append('{"should_speak":true,"reason":"","topic":""}')
-        self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
-        self.assertEqual((await self.job())["until_id"], 0)
-        self.assertEqual(
-            (await self.c.conversation_repo.evaluation_status(self.cid))["until_id"], 0
-        )
 
     async def test_manual_diary_preserves_automatic_task_mark_semantics(self):
         self.now += 9 * 3600
@@ -588,17 +505,17 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         state = await self.c.conversation_repo.load_conversation_state(self.cid)
         self.assertEqual(state["last_diary_date"], "")
         self.assertFalse(state["last_proactive_answered"])
-        # Shared cooldown prevents a second automatic send after a manual one.
+        # Backoff prevents an immediate second automatic send right after a manual one.
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.assertEqual(sum(c[0] == "card" for c in self.c.feishu.calls), 1)
 
     async def test_job_progress_is_conversation_scoped(self):
         await self.add()
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         other = await self.c.conversation_repo.get_or_create_conversation("other")
         await self.add(cid=other)
-        self.c.llm.responses.extend([YES, DREAM])
+        self.c.llm.responses.append(DREAM)
         self.assertTrue(await self.auto.maybe_interject(other, "other"))
         self.assertEqual([c[1] for c in self.c.feishu.calls], ["chat-fixture", "other"])
         metadata = await self.scheduled.status(self.cid)

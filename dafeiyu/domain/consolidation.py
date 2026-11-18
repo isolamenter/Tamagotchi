@@ -27,8 +27,8 @@ confidence（confirmed|uncertain）、supersedes（若明确纠正旧事实，�
 不满足这些类别的内容不建个人信息条目。变化不明确则保留 uncertain，不擅自覆盖已确认条目。
 近期进行中的事件会自动30天过期；不将临时状态写成永久人格。一次仅更新有新证据的键，不全量覆盖人物。
 不要把已知卡片复述一遍。没有新信息时 aliases/cards 都为空。片段带 start_offset/content_complete，未完整的引文不得猜测结尾。
-diary 是本次整理同时产出的对外日记，不是记忆证据。只从 diary_eligible=true 的当天可靠人类原文中挑一件在意的事，以给定角色的口吻表达自己的反应，不做全天流水账、不虚构群友行为、不输出真实账号ID或私密信息。
-日记必须附本批原文的 message_id/quote；已知人物资料、旧积压、旧日记不能当成当天发生的事。没有合适素材，或 diary_enabled=false 时 diary=null；即使没有值得长期保存的卡片，也可以有日记。
+diary 是本次整理同时产出的对外日记，不是记忆证据。只有当 diary_enabled=true 且本批存在 diary_eligible=true 的消息时，才从中挑一件在意的事，以给定角色的口吻表达自己的反应，不做全天流水账、不虚构群友行为、不输出真实账号ID或私密信息。
+日记必须附本批 diary_eligible=true 原文的 message_id/quote；已知人物资料、旧积压、旧日记不能当成当天发生的事。若 diary_enabled=false、本批没有任何 diary_eligible=true 的消息或没有合适素材，必须输出 diary=null；即使没有值得长期保存的卡片，也可以有日记。
 只输出严格 JSON：
 {"aliases":[{"subject_id":"真实ID","alias":"称呼","status":"confirmed|uncertain|retired",
 "evidence":[{"message_id":123,"quote":"证据原文","relation":"self|mention|context"}]}],

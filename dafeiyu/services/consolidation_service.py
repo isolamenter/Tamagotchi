@@ -33,7 +33,12 @@ class ConsolidationService:
                 # Received human messages must be stored before freezing the snapshot.
                 return False
             state = await self.identities.begin_attempt(
-                cid, date, now, options["max_calls_per_day"], options["retry_sec"]
+                cid,
+                date,
+                now,
+                options["max_calls_per_day"],
+                options["retry_sec"],
+                initial_lookback_days=options.get("initial_lookback_days", 0),
             )
             if state is None:
                 return False
@@ -41,23 +46,39 @@ class ConsolidationService:
                 diary_event = next(
                     (e for e in self.config.scheduled_events if e["kind"] == "diary"), None
                 )
-                prompt = (
+                base_prompt = (
                     PROMPT
                     + "\n【仅用于 diary.text 的角色口吻，不改变记忆事实判断和输出结构】\n"
                     + self.config.persona["style"]["prompt"]
                 )
-                if diary_event:
-                    prompt += "\n【日记写作要求】\n" + diary_event["instruction"]
+                diary_suffix = (
+                    ("\n【日记写作要求】\n" + diary_event["instruction"]) if diary_event else ""
+                )
+                max_prompt_len = len(base_prompt) + len(diary_suffix)
+                local_sec = (now + self.config.proactive_tz_offset_hours * 3600) % 86400
+                today_midnight = now - local_sec
+                # Messages received after yesterday's consolidation hour belong to today's cycle.
+                cycle_start = today_midnight - (24 - options["hour"]) * 3600
                 rows = await self.identities.pending(cid, state, options["max_messages"])
                 if not rows:
                     raise ValueError("missing snapshot events")
+                # Keep pre-cycle backlog separate so diary_enabled never spans old and current cycles.
+                if rows[0]["ts"] <= cycle_start:
+                    prefix = []
+                    for r in rows:
+                        if r["ts"] > cycle_start:
+                            break
+                        prefix.append(r)
+                    rows = prefix
                 subjects = {r["sender_open_id"] for r in rows if r["sender_open_id"]}
                 subjects.update(m["open_id"] for r in rows for m in json.loads(r["mentions_json"]))
                 known = await self.identities.aliases(cid, subjects)
                 known = [{k: r[k] for k in ("subject_open_id", "alias", "status")} for r in known]
                 # Bound context independently of backlog or individual message size.
                 known_json = json.dumps(known, ensure_ascii=False)
-                side_budget = max(512, (options["max_context_chars"] - len(prompt) - 2000) // 5)
+                side_budget = max(
+                    512, (options["max_context_chars"] - max_prompt_len - 2000) // 5
+                )
                 while len(known_json) > side_budget:
                     known.pop()
                     known_json = json.dumps(known, ensure_ascii=False)
@@ -74,7 +95,7 @@ class ConsolidationService:
                 remaining = (
                     options["max_context_chars"]
                     - len(json.dumps(profiles, ensure_ascii=False))
-                    - len(prompt)
+                    - max_prompt_len
                     - len(known_json)
                     - 2000
                 )
@@ -101,7 +122,7 @@ class ConsolidationService:
                         diary_eligible=bool(
                             diary_event
                             and row["evidence_text"] is not None
-                            and self.state_domain.local_date_hour(row["ts"])[0] == date
+                            and row["ts"] > cycle_start
                         ),
                         content="",
                         content_complete=False,
@@ -134,6 +155,8 @@ class ConsolidationService:
                     until, offset = row["id"], 0
                 if not events:
                     raise ValueError("context budget cannot fit event metadata")
+                has_diary_eligible = bool(diary_event and any(e["diary_eligible"] for e in events))
+                prompt = base_prompt + (diary_suffix if has_diary_eligible else "")
                 request = json.dumps(
                     {
                         "known_aliases": known,
@@ -144,7 +167,7 @@ class ConsolidationService:
                             for event in events
                         ],
                         "diary_date": date,
-                        "diary_enabled": diary_event is not None,
+                        "diary_enabled": has_diary_eligible,
                     },
                     ensure_ascii=False,
                 )
