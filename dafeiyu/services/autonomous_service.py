@@ -80,14 +80,15 @@ class AutonomousService:
         max_tokens: int,
     ) -> tuple[GeneratedReply, frozenset[str]]:
         history, _ = await self.conversations.load_conversation_context(conversation_id)
-        recall = await self.memory.build_recall_block(conversation_id, query=query, k_recent=3)
+        people: dict[str, str] = {}
+        recall = await self.memory.build_recall_block(conversation_id, query=query, people=people)
         examples, ids = await self.style.render_examples_block(
             query,
             scope="proactive",
             history=history,
             exclude_ids=self.runtime.last_style_ids.get(conversation_id, set()),
         )
-        messages = self.context.base_messages(self.config.system_prompt + recall, history)
+        messages = self.context.base_messages(self.config.system_prompt + recall, history, people)
         messages.append(
             {
                 "role": "system",
@@ -188,13 +189,15 @@ class AutonomousService:
         return rows, fresh if len(fresh) >= self.config.proactive_min_new_msgs else []
 
     async def participation_decision(self, rows: list[dict], state: dict) -> tuple[str, str] | None:
+        people: dict[str, str] = {}
         lines = [
             self.context.wrap_user(
                 r["content"],
                 r["sender_name"],
+                is_observer=r.get("is_observer", False),
+                people=people,
                 sender_open_id=r.get("sender_open_id", ""),
                 mentions=r.get("mentions", ()),
-                ts=r["ts"],
             )
             if r["role"] == "user"
             else self.config.character_name + ": " + r["content"]

@@ -13,6 +13,7 @@ from dafeiyu.repositories.memory_repo import MemoryRepository
 from dafeiyu.runtime import RuntimeState
 
 log = logging.getLogger("dafeiyu")
+RECALL_MAX_CHARS = 8000
 MEMORY_COMPRESS_JSON_SCHEMA = {
     "type": "object",
     "properties": {
@@ -88,7 +89,11 @@ class MemoryService:
         k_relevant: int = 6,
         k_recent: int = 3,
         subject_ids: set[str] | None = None,
+        *,
+        people: dict[str, str] | None = None,
     ) -> str:
+        if people is None:
+            people = {}
         cards_by_id: dict[int, dict] = {}
         if query.strip():
             relevant = await self.recall_relevant_cards(
@@ -110,16 +115,18 @@ class MemoryService:
             cards_by_id.setdefault(card["id"], card)
         cards = list(cards_by_id.values())[:14]
         identity = (
-            await self.identities.render(conversation_id, subjects)
+            await self.identities.render(conversation_id, subjects, people)
             if self.identities is not None
             else ""
         )
         selected = []
+        block = ""
         for card in cards:
-            candidate = self.memory_domain.render_recall_block(selected + [card])
-            if len(candidate) + len(identity) <= 16000:
+            candidate = self.memory_domain.render_recall_block(selected + [card], people)
+            if len(candidate) + len(identity) <= RECALL_MAX_CHARS:
                 selected.append(card)
-        return self.memory_domain.render_recall_block(selected) + identity
+                block = candidate
+        return block + identity
 
     async def _record_compress_failure(
         self,

@@ -1,10 +1,18 @@
 from __future__ import annotations
 
-import json
 import re
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.style import StyleDomain
+
+HISTORY_MAX_MESSAGES = 40
+HISTORY_MAX_CHARS = 8000
+HISTORY_MESSAGE_MAX_CHARS = 1000
+RECENT_DIRECT_MESSAGES = 8
+
+
+def prompt_person(people: dict[str, str], open_id: str) -> str:
+    return people.setdefault(open_id, f"P{len(people) + 1}")
 
 
 def spoken_name(sender_name: str, sender_open_id: str = "") -> str:
@@ -28,56 +36,64 @@ class ConversationContext:
         text: str,
         sender_name: str = "",
         is_observer: bool = False,
+        *,
+        people: dict[str, str],
         sender_open_id: str = "",
         mentions=(),
-        source_message_id: str = "",
-        ts=None,
     ) -> str:
-        if sender_open_id or mentions:
-            metadata = json.dumps(
-                {
-                    "sender_open_id": sender_open_id,
-                    "mentions": list(mentions),
-                    "source_message_id": source_message_id,
-                    "ts": ts,
-                },
-                ensure_ascii=False,
-            )
-            text = "【平台身份元数据；仅供归属，不在回复展示ID】" + metadata + "\n" + text
         speaker = spoken_name(sender_name, sender_open_id)
         speaker = f"群友 {speaker}" if speaker else "群友（名字未知）"
+        sender = f"【{prompt_person(people, sender_open_id)}】" if sender_open_id else ""
+        targets = []
+        for mention in mentions:
+            if open_id := mention.get("open_id"):
+                person = prompt_person(people, open_id)
+                name = spoken_name(mention.get("name", ""), open_id)
+                targets.append(f"{name}({person})" if name else person)
+        if targets:
+            text = f"【提及 {'、'.join(dict.fromkeys(targets))}】{text}"
+        text = sender + text
         if is_observer:
             return self.config.user_wrap_observer_template.format(speaker=speaker, user_text=text)
-        if sender_name or sender_open_id:
+        if sender_name or sender_open_id or targets:
             return self.config.user_wrap_direct_template.format(speaker=speaker, user_text=text)
         return self.config.user_wrap_template.format(user_text=text)
 
-    def base_messages(self, system_content: str, history: list[dict]) -> list[dict]:
-        messages: list[dict[str, str]] = [{"role": "system", "content": system_content}]
-        for item in history:
+    def base_messages(
+        self, system_content: str, history: list[dict], people: dict[str, str]
+    ) -> list[dict]:
+        newest_first = range(len(history) - 1, -1, -1)
+        direct = [
+            i
+            for i in newest_first
+            if history[i].get("source", "direct") == "direct" and not history[i].get("is_observer")
+        ][:RECENT_DIRECT_MESSAGES]
+        priority = direct + [i for i in newest_first if i not in direct]
+        selected = {}
+        remaining = HISTORY_MAX_CHARS
+        for i in priority:
+            item = history[i]
+            text = item["content"]
+            if len(text) > HISTORY_MESSAGE_MAX_CHARS:
+                text = text[:HISTORY_MESSAGE_MAX_CHARS] + "…（历史消息已截短）"
             if item["role"] == "user":
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": self.wrap_user(
-                            item["content"],
-                            sender_name=item.get("sender_name", ""),
-                            is_observer=item.get("is_observer", False),
-                            sender_open_id=item.get("sender_open_id", ""),
-                            mentions=item.get("mentions", ()),
-                            source_message_id=item.get("source_message_id", ""),
-                            ts=item.get("ts"),
-                        ),
-                    }
+                text = self.wrap_user(
+                    text,
+                    sender_name=item.get("sender_name", ""),
+                    is_observer=item.get("is_observer", False),
+                    people=people,
+                    sender_open_id=item.get("sender_open_id", ""),
+                    mentions=item.get("mentions", ()),
                 )
-            else:
-                messages.append(
-                    {
-                        "role": item["role"],
-                        "content": ("【梦境想象】" if item.get("source") == "dream" else "")
-                        + item["content"],
-                    }
-                )
+            elif item.get("source") == "dream":
+                text = "【梦境想象】" + text
+            if len(text) <= remaining:
+                selected[i] = {"role": item["role"], "content": text}
+                remaining -= len(text)
+            if len(selected) == HISTORY_MAX_MESSAGES or not remaining:
+                break
+        messages = [{"role": "system", "content": system_content}]
+        messages.extend(selected[i] for i in sorted(selected))
         return messages
 
     def clean_text(self, raw: str, mentions: list[dict], bot_open_id: str = "") -> str:

@@ -5,6 +5,7 @@ import math
 import struct
 
 from dafeiyu.config import AppConfig
+from dafeiyu.domain.conversation import prompt_person
 
 
 class MemoryDomain:
@@ -25,15 +26,16 @@ class MemoryDomain:
         denominator = math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
         return sum(x * y for x, y in zip(a, b, strict=True)) / denominator if denominator else 0.0
 
-    def render_recall_block(self, cards: list[dict]) -> str:
+    def render_recall_block(self, cards: list[dict], people: dict[str, str]) -> str:
         if not cards:
             return ""
         sorted_cards = sorted(cards, key=lambda card: (-card.get("score", 0), -card.get("id", 0)))
         lines = []
         for card in sorted_cards:
             kind_str = card.get("kind") or "事实"
-            if not card.get("subject_ids") and kind_str != "imagination":
-                kind_str = "未归属历史线索（非当前个人事实）"
+            subjects = card.get("subject_ids", [])
+            if not subjects and kind_str != "imagination":
+                kind_str = f"{kind_str}，未归属历史线索（非当前个人事实）"
             line = self.config.recall_card_template.format(
                 kind=kind_str,
                 when=card.get("when") or "某时",
@@ -41,22 +43,13 @@ class MemoryDomain:
                 what=(card.get("what") or "").strip(),
                 vibe=(card.get("vibe") or "").strip(),
             )
-            subjects = card.get("subject_ids", [])
             meta = {
-                "subject_ids": subjects,
-                "reporter_ids": card.get("reporter_ids", []),
+                "subject_ids": [prompt_person(people, oid) for oid in subjects],
                 "confidence": card.get("confidence", "uncertain"),
-                "original_kind": card.get("kind", ""),
-                "profile_key": card.get("profile_key", ""),
-                "expires_at": card.get("expires_at"),
-                "sources": [
-                    {"id": e.get("source_message_id", ""), "ts": e.get("ts")}
-                    for e in card.get("evidence", [])
-                ],
             }
-            line += " 【归属元数据；无主体ID的旧记忆不得按同名认领】" + json.dumps(
-                meta, ensure_ascii=False
-            )
+            if subjects and card.get("reporter_ids"):
+                meta["reporter_ids"] = [prompt_person(people, oid) for oid in card["reporter_ids"]]
+            line += " " + json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
             lines.append(line)
         return self.config.recall_header + "\n".join(lines)
 

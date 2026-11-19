@@ -322,7 +322,7 @@ class StyleDomainTests(unittest.TestCase):
                     {"role": "assistant", "content": f"a{index}"},
                 ]
             )
-        messages = pet.base_messages("system", history)
+        messages = pet.base_messages("system", history, {})
         contents = [item["content"] for item in messages]
         for index in range(6):
             self.assertIn(f"u{index}", "\n".join(contents))
@@ -330,6 +330,30 @@ class StyleDomainTests(unittest.TestCase):
             self.assertIn(f"a{index}", contents)
         self.assertIn("a4", contents)
         self.assertEqual(contents[-1], "a5")
+
+    def test_history_budget_prioritizes_direct_dialogue_and_preserves_order(self):
+        pet = ConversationContext(make_config())
+        dialogue = [
+            {"role": "user", "content": "刚才的问题", "source": "direct"},
+            {"role": "assistant", "content": "前一轮结论", "source": "direct"},
+        ]
+        observers = [
+            {"role": "user", "content": f"旁听{i:02d}", "source": "observer", "is_observer": True}
+            for i in range(60)
+        ]
+        messages = pet.base_messages("system", dialogue + observers, {})[1:]
+        self.assertEqual(len(messages), 40)
+        self.assertIn("刚才的问题", messages[0]["content"])
+        self.assertEqual(messages[1]["content"], "前一轮结论")
+        self.assertIn("旁听22", messages[2]["content"])
+        self.assertIn("旁听59", messages[-1]["content"])
+
+        long_history = [{"role": "assistant", "source": "dream", "content": "长" * 20000}] * 12
+        messages = pet.base_messages("system", dialogue + long_history, {})[1:]
+        self.assertLessEqual(sum(len(message["content"]) for message in messages), 8000)
+        self.assertEqual(messages[1]["content"], "前一轮结论")
+        self.assertTrue(messages[-1]["content"].startswith("【梦境想象】"))
+        self.assertTrue(messages[-1]["content"].endswith("（历史消息已截短）"))
 
 
 class StateDomainTests(unittest.TestCase):
@@ -385,7 +409,8 @@ class MemoryDomainTests(unittest.TestCase):
             [
                 {"id": 2, "when": "later", "who": "A", "what": "second", "vibe": "", "score": 0.7},
                 {"id": 1, "when": "first", "who": "B", "what": "first", "vibe": "", "score": 0.9},
-            ]
+            ],
+            {},
         )
         self.assertLess(block.index("first"), block.index("second"))
 

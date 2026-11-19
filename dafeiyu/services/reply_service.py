@@ -52,7 +52,12 @@ class ReplyService:
         )
 
     async def _recall(
-        self, conversation_id: int, items: list[IncomingMessage], history: list[dict], query: str
+        self,
+        conversation_id: int,
+        items: list[IncomingMessage],
+        history: list[dict],
+        query: str,
+        people: dict[str, str],
     ) -> str:
         subjects = {item.sender_open_id for item in items if item.sender_open_id}
         subjects.update(m["open_id"] for item in items for m in item.mentions)
@@ -78,7 +83,7 @@ class ReplyService:
                 ),
             )
         recall = await self.memory.build_recall_block(
-            conversation_id, query=query, subject_ids=subjects
+            conversation_id, query=query, subject_ids=subjects, people=people
         )
         return recall + resolution
 
@@ -86,6 +91,7 @@ class ReplyService:
         self, conversation_id: int, items: list[IncomingMessage], current_ids: set[int]
     ) -> GeneratedReply:
         web_search = self.config.llm_provider == "gemini"
+        people: dict[str, str] = {}
         history, _ = await self.conversations.load_conversation_context(conversation_id)
         history = [row for row in history if row["id"] not in current_ids]
         query = "\n".join(item.text for item in items)
@@ -98,7 +104,9 @@ class ReplyService:
                 exclude_ids=self.runtime.last_style_ids.get(conversation_id, set()),
             )
         )
-        recall_task = asyncio.create_task(self._recall(conversation_id, items, history, query))
+        recall_task = asyncio.create_task(
+            self._recall(conversation_id, items, history, query, people)
+        )
         try:
             recall, (style_text, example_ids) = await asyncio.gather(recall_task, style_task)
         except BaseException:
@@ -106,7 +114,7 @@ class ReplyService:
             recall_task.cancel()
             await asyncio.gather(recall_task, style_task, return_exceptions=True)
             raise
-        messages = self.context.base_messages(self.config.system_prompt + recall, history)
+        messages = self.context.base_messages(self.config.system_prompt + recall, history, people)
         messages.append(
             {
                 "role": "system",
@@ -126,10 +134,9 @@ class ReplyService:
                 "content": self.context.wrap_user(
                     item.text,
                     item.sender_name,
+                    people=people,
                     sender_open_id=item.sender_open_id,
                     mentions=item.mentions,
-                    source_message_id=item.message_id,
-                    ts=item.sent_at,
                 ),
             }
             for item in items

@@ -149,6 +149,42 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("人物指代尚不明确", prompt)
         self.assertIn("自然询问说的是哪位", prompt)
 
+    async def test_reply_links_distinct_same_name_mentions_to_their_recalled_profiles(self):
+        for person, fact in (("bob", "茶"), ("carol", "咖啡")):
+            self.seed_alias(person, "小林")
+            await self.seed_profile(person, f"喜欢{fact}")
+            await self.c.message_repo.append_message(
+                self.cid,
+                "user",
+                f"我喜欢{fact}",
+                sender_name="小林",
+                sender_open_id=person,
+                source_message_id=f"platform-{person}",
+            )
+        text = "@小林 @小林 你们喜欢什么？" + "长" * 2000
+        mentions = ({"open_id": "bob", "name": "小林"}, {"open_id": "carol", "name": "小林"})
+        self.c.llm.responses.append(REPLY)
+        await self.c.services.reply.generate(
+            self.cid, [self.incoming(text, mentions=mentions)], set()
+        )
+
+        messages = self.c.llm.calls[-1]
+        first, second = (m["content"] for m in messages[1:3])
+        first_person = first.split("【", 1)[1].split("】", 1)[0]
+        second_person = second.split("【", 1)[1].split("】", 1)[0]
+        self.assertNotEqual(first_person, second_person)
+        self.assertIn(
+            f"【提及 小林({first_person})、小林({second_person})】", messages[-1]["content"]
+        )
+        self.assertIn(text, messages[-1]["content"])
+        prompt = messages[0]["content"]
+        for fact, person in (("茶", first_person), ("咖啡", second_person)):
+            card = next(line for line in prompt.splitlines() if f"喜欢{fact}" in line)
+            self.assertIn(f'"subject_ids":["{person}"]', card)
+        request = "\n".join(m["content"] for m in messages)
+        for internal_id in ("platform-bob", "platform-carol", "source-bob", "source-carol"):
+            self.assertNotIn(internal_id, request)
+
     async def test_unknown_and_cross_chat_subject_ids_are_rejected(self):
         self.seed_alias("bob", "小林")
         other = await self.c.conversation_repo.get_or_create_conversation("other-private-chat")
@@ -266,20 +302,23 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         for index in range(80):
             self.seed_alias("alice", f"别名{index}" + "长" * 60)
         block = await self.c.services.memory.build_recall_block(self.cid, subject_ids={"alice"})
-        self.assertLessEqual(len(block), 16000)
-        marker = "【归属元数据；无主体ID的旧记忆不得按同名认领】"
+        self.assertLessEqual(len(block), 8000)
+        marker = ' {"subject_ids":'
         parsed = 0
         for line in block.splitlines():
             if marker in line:
-                metadata = json.loads(line.split(marker, 1)[1])
-                self.assertEqual(metadata["subject_ids"], ["alice"])
-                self.assertEqual(metadata["sources"], [{"id": "source-alice", "ts": 1700000000.0}])
+                metadata = json.loads(line[line.index(marker) + 1 :])
+                self.assertEqual(metadata["subject_ids"], ["P1"])
+                self.assertEqual(metadata["reporter_ids"], ["P1"])
+                self.assertEqual(metadata["confidence"], "confirmed")
+                self.assertNotIn("sources", metadata)
                 parsed += 1
         self.assertGreater(parsed, 0)
         self.assertLess(parsed, 8)
         alias_block = json.loads(block.splitlines()[-1])
         self.assertTrue(alias_block)
-        self.assertTrue(all(row["subject_open_id"] == "alice" for row in alias_block))
+        self.assertTrue(all(row["subject_id"] == "P1" for row in alias_block))
+        self.assertNotIn("source-alice", block)
 
     async def test_old_ongoing_event_is_not_reactivated_at_consolidation_time(self):
         now = time.time()
@@ -374,8 +413,8 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         block = await self.c.services.memory.build_recall_block(self.cid, subject_ids={"alice"})
         legacy_line = next(line for line in block.splitlines() if "旧卡声称" in line)
         self.assertIn("未归属历史线索（非当前个人事实）", legacy_line)
-        self.assertIn('"subject_ids": []', legacy_line)
-        self.assertIn('"confidence": "uncertain"', legacy_line)
+        self.assertIn('"subject_ids":[]', legacy_line)
+        self.assertIn('"confidence":"uncertain"', legacy_line)
         self.assertIn("本人确认喜欢茶", block)
 
     async def test_mentioned_addressee_is_not_assumed_to_be_requested_profile_subject(self):

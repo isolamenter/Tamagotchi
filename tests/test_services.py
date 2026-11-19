@@ -141,9 +141,12 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         users = [m["content"] for m in request if m["role"] == "user"]
         self.assertEqual(sum("第一段" in m for m in users), 1)
         self.assertEqual(sum("第二段" in m for m in users), 1)
-        self.assertTrue(any("lice" in m and "第一段" in m for m in users))
-        self.assertTrue(any("bob" in m and "第二段" in m for m in users))
+        self.assertCountEqual([m.split("【", 1)[1].split("】", 1)[0] for m in users], ["P1", "P2"])
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
+        self.assertEqual(
+            {r["content"]: r["sender_open_id"] for r in rows if r["role"] == "user"},
+            {"第一段": "alice", "第二段": "bob"},
+        )
         self.assertEqual(sum(r["role"] == "assistant" for r in rows), 1)
 
     async def test_malformed_model_output_never_leaks_to_chat(self):
@@ -352,6 +355,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                     self.c.config.fallback_replies["empty_llm"],
                 )
         self.c.llm.embed_text, self.c.llm.chat_json = original
+        self.c.services.reply.config = self.c.config
         await self.c.services.reply.handle_message_event(event("@_bot 还在吗", message_id="next"))
         self.assertEqual(self.c.feishu.calls[-1][-1], "在呢")
 
@@ -523,7 +527,7 @@ class ProcessingFeedbackTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(style_started.wait(), 1)
             return {"resolved"}, "\n【路由】"
 
-        async def recall(conversation_id, *, query, subject_ids):
+        async def recall(conversation_id, *, query, subject_ids, people):
             recalled.append(subject_ids)
             return ""
 

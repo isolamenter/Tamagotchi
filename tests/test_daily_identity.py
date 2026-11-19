@@ -112,7 +112,8 @@ class DailyIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("我叫", self.request()["events"][0]["content"])
         block = await self.c.services.memory.build_recall_block(self.cid, subject_ids={"bob"})
         self.assertIn("小林", block)
-        self.assertIn("bob", block)
+        self.assertIn('"subject_id": "P1"', block)
+        self.assertNotIn("bob", block)
 
     async def test_quote_is_not_rebound_to_reporter_and_wrong_self_subject_is_rejected(self):
         mid = await self.add(
@@ -450,7 +451,7 @@ class DailyIdentityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.run_daily(cards=cards))
         block = await self.c.services.memory.build_recall_block(self.cid, subject_ids={"alice"})
         self.assertLessEqual(block.count("FACT-"), 8)
-        self.assertLessEqual(len(block), 16000)
+        self.assertLessEqual(len(block), 8000)
         self.assertNotIn("FACT-00", block)
 
     async def test_cross_subject_profile_supersession_is_rejected_atomically(self):

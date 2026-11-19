@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from dafeiyu.domain.conversation import spoken_name
+from dafeiyu.domain.conversation import prompt_person, spoken_name
 from dafeiyu.repositories.sqlite import Database
 
 HUMAN_SOURCES = (
@@ -304,11 +304,18 @@ class IdentityRepository:
 
         return await asyncio.to_thread(write)
 
-    async def render(self, cid: int, subjects: set[str]) -> str:
+    async def render(self, cid: int, subjects: set[str], people: dict[str, str]) -> str:
         rows = await self.aliases(cid, subjects)
         if not rows:
             return ""
-        data = [{k: r[k] for k in ("subject_open_id", "alias", "status")} for r in rows]
+        data = [
+            {
+                "subject_id": prompt_person(people, row["subject_open_id"]),
+                "alias": row["alias"],
+                "status": row["status"],
+            }
+            for row in rows
+        ]
         while len(json.dumps(data, ensure_ascii=False)) > 4000:
             data.pop()
         return (
