@@ -637,6 +637,35 @@ class EmbeddingBatchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DescribeImageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_luna_uses_low_reasoning_for_chat_and_caption(self):
+        llm = LLMClient.__new__(LLMClient)
+        llm.provider = "openai"
+        llm.config = replace(make_config(), model_name="gpt-6-luna")
+        create = AsyncMock(
+            return_value=SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop",
+                        message=SimpleNamespace(content='{"ok": true}'),
+                    )
+                ]
+            )
+        )
+        llm.client = typing.cast(
+            typing.Any, SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        )
+
+        await llm.chat_json([], max_tokens=256, temperature=0.5)
+        await llm.describe_image(b"\xff\xd8synthetic")
+
+        chat, caption = (call.kwargs for call in create.await_args_list)
+        self.assertEqual(chat["max_completion_tokens"], 256)
+        self.assertEqual(caption["max_completion_tokens"], llm.caption_max_tokens)
+        for request in (chat, caption):
+            self.assertEqual(request["reasoning_effort"], "low")
+            self.assertNotIn("max_tokens", request)
+            self.assertNotIn("temperature", request)
+
     async def test_openai_sends_data_url_and_returns_caption(self):
         seen = {}
 

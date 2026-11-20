@@ -265,6 +265,12 @@ class LLMClient:
         vectors = await self.embed_texts([text], purpose=purpose)
         return vectors[0] if vectors else None
 
+    def _openai_completion_options(self, max_tokens: int, temperature: float) -> dict:
+        if self.config.model_name == "gpt-6-luna":
+            # Luna uses the default temperature when reasoning is enabled.
+            return {"max_completion_tokens": max_tokens, "reasoning_effort": "low"}
+        return {"max_tokens": max_tokens, "temperature": temperature}
+
     async def chat_json(
         self,
         messages: list[dict],
@@ -307,9 +313,8 @@ class LLMClient:
         resp = await self.client.chat.completions.create(
             model=self.config.model_name,
             messages=messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
             response_format={"type": "json_object"},
+            **self._openai_completion_options(max_tokens, temperature),
         )
         if resp.choices[0].finish_reason == "length":
             raise RuntimeError("Model output exceeded token limit")
@@ -471,8 +476,7 @@ class LLMClient:
                         ],
                     }
                 ],
-                max_tokens=self.caption_max_tokens,
-                temperature=self.caption_temperature,
+                **self._openai_completion_options(self.caption_max_tokens, self.caption_temperature),
             )
             return (resp.choices[0].message.content or "").strip() or None
         except Exception as exc:
