@@ -142,6 +142,66 @@ class MessageRepository:
     ) -> list[dict]:
         return await asyncio.to_thread(self._recent_messages, conversation_id, limit, before_id)
 
+    def _find_by_source_message_id(
+        self, conversation_id: int, source_message_id: str
+    ) -> dict | None:
+        if not source_message_id:
+            return None
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT id, role, content, sender_name, sender_open_id, ts, source "
+                "FROM messages WHERE conversation_id = ? AND source_message_id = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (conversation_id, source_message_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    async def find_by_source_message_id(
+        self, conversation_id: int, source_message_id: str
+    ) -> dict | None:
+        return await asyncio.to_thread(
+            self._find_by_source_message_id, conversation_id, source_message_id
+        )
+
+    def _recent_assistant_messages(
+        self,
+        conversation_id: int,
+        *,
+        sources: tuple[str, ...],
+        since_ts: float = 0.0,
+        limit: int = 20,
+    ) -> list[dict]:
+        if not sources or limit <= 0:
+            return []
+        placeholders = ",".join("?" for _ in sources)
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT id, content, ts, source FROM messages "
+                f"WHERE conversation_id = ? AND role = 'assistant' "
+                f"AND source IN ({placeholders}) AND ts > ? "
+                f"ORDER BY id DESC LIMIT ?",
+                (conversation_id, *sources, since_ts, limit),
+            ).fetchall()
+        items = [dict(row) for row in rows]
+        items.reverse()
+        return items
+
+    async def recent_assistant_messages(
+        self,
+        conversation_id: int,
+        *,
+        sources: tuple[str, ...] = ("direct", "proactive"),
+        since_ts: float = 0.0,
+        limit: int = 20,
+    ) -> list[dict]:
+        return await asyncio.to_thread(
+            self._recent_assistant_messages,
+            conversation_id,
+            sources=sources,
+            since_ts=since_ts,
+            limit=limit,
+        )
+
     def _count_unsummarized(self, conversation_id: int) -> int:
         with self.db.connect() as conn:
             row = conn.execute(

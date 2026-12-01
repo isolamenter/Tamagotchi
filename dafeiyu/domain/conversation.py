@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import re
+import time
 
 from dafeiyu.config import AppConfig
+from dafeiyu.domain.state import StateDomain
 from dafeiyu.domain.style import StyleDomain
 
 HISTORY_MAX_MESSAGES = 40
 HISTORY_MAX_CHARS = 8000
 HISTORY_MESSAGE_MAX_CHARS = 1000
 RECENT_DIRECT_MESSAGES = 8
+HISTORY_GAP_SEC = 1800
 
 
 def prompt_person(people: dict[str, str], open_id: str) -> str:
@@ -27,9 +30,47 @@ class ConversationContext:
     def __init__(self, config: AppConfig):
         self.config = config
         self.style_domain = StyleDomain(config)
+        self.state_domain = StateDomain(config)
 
     def render_style_examples(self, query: str, *, scope: str = "reply") -> str:
         return self.style_domain.render_examples_block(query, scope=scope)
+
+    def current_time_notice(
+        self,
+        now: float | None = None,
+        *,
+        chat_type: str = "group",
+        last_message_ts: float = 0.0,
+    ) -> str:
+        now = time.time() if now is None else now
+        clock = self.state_domain.format_local_clock(now)
+        scene = (
+            "当前是一对一私聊，直接和对方自然聊天即可，不要称呼对方“群友”。"
+            if chat_type == "p2p"
+            else "当前是群聊。"
+        )
+        gap = ""
+        if last_message_ts > 0 and now - last_message_ts >= HISTORY_GAP_SEC:
+            gap_text = self.state_domain.format_time_gap(now - last_message_ts)
+            if gap_text:
+                gap = f"（上一条消息在{gap_text}）"
+        return f"【当前现场】{clock}{gap}；{scene}"
+
+    def _history_time_prefix(self, prev_ts: float, curr_ts: float, *, skipped: bool) -> str:
+        if not curr_ts or curr_ts <= 0:
+            return ""
+        if not prev_ts or prev_ts <= 0:
+            return ""
+        delta = curr_ts - prev_ts
+        if delta < HISTORY_GAP_SEC and not skipped:
+            return ""
+        local = self.state_domain.local_time(curr_ts)
+        stamp = time.strftime("%m-%d %H:%M", local)
+        if skipped and delta >= HISTORY_GAP_SEC:
+            return f"【时间：{stamp}，中间省略了更早的群聊】"
+        if skipped:
+            return f"【时间：{stamp}，中间省略了部分消息】"
+        return f"【时间：{stamp}】"
 
     def wrap_user(
         self,
@@ -40,9 +81,11 @@ class ConversationContext:
         people: dict[str, str],
         sender_open_id: str = "",
         mentions=(),
+        chat_type: str = "group",
+        quoted_context: str = "",
+        time_prefix: str = "",
     ) -> str:
         speaker = spoken_name(sender_name, sender_open_id)
-        speaker = f"群友 {speaker}" if speaker else "群友（名字未知）"
         sender = f"【{prompt_person(people, sender_open_id)}】" if sender_open_id else ""
         targets = []
         for mention in mentions:
@@ -52,15 +95,29 @@ class ConversationContext:
                 targets.append(f"{name}({person})" if name else person)
         if targets:
             text = f"【提及 {'、'.join(dict.fromkeys(targets))}】{text}"
-        text = sender + text
+        if quoted_context:
+            text = f"{quoted_context}\n{text}"
+        text = time_prefix + sender + text
+        if chat_type == "p2p" and not is_observer:
+            return self.config.user_wrap_p2p_template.format(user_text=text)
+        speaker_label = f"群友 {speaker}" if speaker else "群友（名字未知）"
         if is_observer:
-            return self.config.user_wrap_observer_template.format(speaker=speaker, user_text=text)
+            return self.config.user_wrap_observer_template.format(
+                speaker=speaker_label, user_text=text
+            )
         if sender_name or sender_open_id or targets:
-            return self.config.user_wrap_direct_template.format(speaker=speaker, user_text=text)
+            return self.config.user_wrap_direct_template.format(
+                speaker=speaker_label, user_text=text
+            )
         return self.config.user_wrap_template.format(user_text=text)
 
     def base_messages(
-        self, system_content: str, history: list[dict], people: dict[str, str]
+        self,
+        system_content: str,
+        history: list[dict],
+        people: dict[str, str],
+        *,
+        chat_type: str = "group",
     ) -> list[dict]:
         newest_first = range(len(history) - 1, -1, -1)
         direct = [
@@ -69,8 +126,9 @@ class ConversationContext:
             if history[i].get("source", "direct") == "direct" and not history[i].get("is_observer")
         ][:RECENT_DIRECT_MESSAGES]
         priority = direct + [i for i in newest_first if i not in direct]
-        selected = {}
+        selected_indices: list[int] = []
         remaining = HISTORY_MAX_CHARS
+        pre_formatted: dict[int, tuple[str, str]] = {}
         for i in priority:
             item = history[i]
             text = item["content"]
@@ -84,16 +142,35 @@ class ConversationContext:
                     people=people,
                     sender_open_id=item.get("sender_open_id", ""),
                     mentions=item.get("mentions", ()),
+                    chat_type=chat_type,
                 )
             elif item.get("source") == "dream":
                 text = "【梦境想象】" + text
+            elif item.get("source") == "diary":
+                text = "【当日日记】" + text
             if len(text) <= remaining:
-                selected[i] = {"role": item["role"], "content": text}
+                pre_formatted[i] = (item["role"], text)
+                selected_indices.append(i)
                 remaining -= len(text)
-            if len(selected) == HISTORY_MAX_MESSAGES or not remaining:
+            if len(selected_indices) == HISTORY_MAX_MESSAGES or not remaining:
                 break
         messages = [{"role": "system", "content": system_content}]
-        messages.extend(selected[i] for i in sorted(selected))
+        prev_idx: int | None = None
+        prev_ts = 0.0
+        for i in sorted(selected_indices):
+            role, text = pre_formatted[i]
+            curr_ts = float(history[i].get("ts") or 0.0)
+            skipped = prev_idx is not None and i - prev_idx > 1
+            time_prefix = self._history_time_prefix(prev_ts, curr_ts, skipped=skipped)
+            if time_prefix and role == "user":
+                time_prefix += "\n"
+            if time_prefix and len(time_prefix) <= remaining:
+                text = time_prefix + text
+                remaining -= len(time_prefix)
+            messages.append({"role": role, "content": text})
+            prev_idx = i
+            if curr_ts > 0:
+                prev_ts = curr_ts
         return messages
 
     def clean_text(self, raw: str, mentions: list[dict], bot_open_id: str = "") -> str:

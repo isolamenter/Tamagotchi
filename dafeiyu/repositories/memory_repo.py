@@ -138,8 +138,9 @@ class MemoryRepository:
             scored.append((sim, row))
         scored.sort(key=lambda item: item[0], reverse=True)
         out = []
+        min_sim = max(0.0, float(self.config.recall_min_similarity))
         for sim, row in scored[:k]:
-            if sim <= 0.0:
+            if sim <= 0.0 or sim < min_sim:
                 continue
             out.append(
                 {
@@ -151,6 +152,7 @@ class MemoryRepository:
                     "who": row["who"],
                     "what": row["what"],
                     "vibe": row["vibe"],
+                    "created_at": row["created_at"],
                 }
             )
         return out
@@ -185,6 +187,7 @@ class MemoryRepository:
                 "who": row["who"],
                 "what": row["what"],
                 "vibe": row["vibe"],
+                "created_at": row["created_at"],
             }
             for row in rows
         ]

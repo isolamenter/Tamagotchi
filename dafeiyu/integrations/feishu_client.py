@@ -185,7 +185,7 @@ class FeishuClient:
                 % (data.get("code") if isinstance(data, dict) else "invalid_response")
             )
 
-    async def reply_text(self, message_id: str, text: str) -> None:
+    async def reply_text(self, message_id: str, text: str) -> str:
         data = await self._authed_request(
             "POST",
             f"{self.config.feishu_base}/im/v1/messages/{message_id}/reply",
@@ -202,8 +202,9 @@ class FeishuClient:
                 data.get("code") if isinstance(data, dict) else "invalid_response",
             )
             raise RuntimeError("Feishu reply failed")
+        return str((data.get("data") or {}).get("message_id") or "")
 
-    async def send_text(self, chat_id: str, text: str) -> None:
+    async def send_text(self, chat_id: str, text: str) -> str:
         data = await self._authed_request(
             "POST",
             f"{self.config.feishu_base}/im/v1/messages",
@@ -225,6 +226,7 @@ class FeishuClient:
                 data.get("code") if isinstance(data, dict) else "invalid_response",
             )
             raise RuntimeError("Feishu send failed")
+        return str((data.get("data") or {}).get("message_id") or "")
 
     # token 失效/缺 scope 的业务码：命中则清缓存换新 token 重试一次。
     # 99991672 = 应用缺 scope（发版后旧 token 无新权限，换新即好）。

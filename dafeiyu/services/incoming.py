@@ -30,6 +30,7 @@ class IncomingMessage:
     mentions: tuple[dict, ...] = ()
     content_kind: str = "text"
     evidence_text: str | None = None
+    parent_id: str = ""
 
 
 class IncomingService:
@@ -156,6 +157,8 @@ class IncomingService:
             evidence_text = self.context.clean_text(" ".join(human_parts).strip(), mentions, bot_id)
         elif kind == "text":
             text = data.get("text") or ""
+        elif kind == "sticker":
+            text, fallback = "", "sticker"
         else:
             text, fallback = "", "non_text"
         if not isinstance(text, str):
@@ -171,6 +174,7 @@ class IncomingService:
                 text = (text + " @" + name).strip()
         if not text and not fallback:
             fallback = "empty_text"
+        parent_id = str(message.get("parent_id") or "").strip()
         return IncomingMessage(
             message_id,
             chat_id,
@@ -184,4 +188,5 @@ class IncomingService:
             tuple({"open_id": oid, "name": name} for oid, name in people.items()),
             kind or "unknown",
             text if evidence_text is None else evidence_text,
+            parent_id,
         )

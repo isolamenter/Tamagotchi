@@ -42,12 +42,14 @@ class AppConfig:
     meme_catalog: MemeCatalog
 
     persona_style_prompt: str
+    persona_visual_prompt: str
     persona_style_reinforcement: str
     system_prompt: str
     persona_reinforcement: str
     user_wrap_template: str
     user_wrap_direct_template: str
     user_wrap_observer_template: str
+    user_wrap_p2p_template: str
     compress_prompt: str
     compress_user_line_template: str
     compress_assistant_line_template: str
@@ -55,6 +57,7 @@ class AppConfig:
     recall_header: str
     recall_card_template: str
     json_output_prompt: str
+    json_output_prompt_no_meme: str
     web_search_prompt: str
     proactive_eval_prompt: str
     proactive_prompt: str
@@ -67,12 +70,14 @@ class AppConfig:
     buffer_keep: int
     compress_threshold: int
     recall_scan_max: int
+    recall_min_similarity: float
     reply_debounce_sec: float
     meme_review_timeout_sec: float
     observer_flush_max_count: int
     reply_max_tokens: int
     reply_temperature: float
     autonomous_temperature: float
+    dream_temperature: float
     scheduled_max_tokens: int
     compress_max_tokens: int
     reply_timeout_sec: float
@@ -129,9 +134,9 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     card_config = settings.get("card", {})
     style_retrieval = settings.get("style_retrieval", {})
 
-    persona_style_prompt = "\n\n".join(
-        (persona["style"]["prompt"].strip(), persona["visual"]["prompt"].strip())
-    )
+    persona_visual_prompt = persona["visual"]["prompt"].strip()
+    visual_chat = (persona["visual"].get("chat_summary") or persona_visual_prompt).strip()
+    persona_style_prompt = "\n\n".join((persona["style"]["prompt"].strip(), visual_chat))
     persona_style_reinforcement = persona["style"]["reinforcement"].strip()
     system_prompt = prompts["system"]["template"].format(style_prompt=persona_style_prompt)
     persona_reinforcement = prompts["persona_reinforcement"]["template"].format(
@@ -191,12 +196,16 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
             "init_timeout_sec": float(style_retrieval.get("init_timeout_sec", 30.0)),
         },
         persona_style_prompt=persona_style_prompt,
+        persona_visual_prompt=persona_visual_prompt,
         persona_style_reinforcement=persona_style_reinforcement,
         system_prompt=system_prompt,
         persona_reinforcement=persona_reinforcement,
         user_wrap_template=prompts["user_wrap"]["template"],
         user_wrap_direct_template=prompts["user_wrap"]["direct_template"],
         user_wrap_observer_template=prompts["user_wrap"]["observer_template"],
+        user_wrap_p2p_template=prompts["user_wrap"].get(
+            "p2p_template", prompts["user_wrap"]["template"]
+        ),
         compress_prompt=prompts["compress"]["prompt"],
         compress_user_line_template=prompts["compress"]["user_line_template"],
         compress_assistant_line_template=prompts["compress"]["assistant_line_template"].replace(
@@ -206,6 +215,9 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         recall_header=prompts["recall"]["header"],
         recall_card_template=prompts["recall"]["card_template"],
         json_output_prompt=prompts["json_output"]["prompt"] + "\n" + meme_catalog.render_prompt(),
+        json_output_prompt_no_meme=prompts["json_output"].get(
+            "prompt_no_meme", prompts["json_output"]["prompt"]
+        ),
         web_search_prompt=prompts["web_search"]["prompt"],
         proactive_eval_prompt=prompts.get("proactive_eval", {}).get("prompt", ""),
         proactive_prompt=prompts["proactive"]["prompt"],
@@ -232,12 +244,14 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         buffer_keep=int(memory_config.get("buffer_keep", 80)),
         compress_threshold=int(memory_config.get("compress_threshold", 200)),
         recall_scan_max=int(memory_config.get("recall_scan_max", 2000)),
+        recall_min_similarity=float(memory_config.get("recall_min_similarity", 0.35)),
         reply_debounce_sec=float(reply_config.get("debounce_sec", 1.5)),
         meme_review_timeout_sec=float(meme_config["review_timeout_sec"]),
         observer_flush_max_count=int(observer_config.get("flush_max_count", 50)),
         reply_max_tokens=int(llm_config.get("reply_max_tokens", 1200)),
-        reply_temperature=float(llm_config.get("reply_temperature", 0.5)),
-        autonomous_temperature=float(llm_config.get("autonomous_temperature", 0.5)),
+        reply_temperature=float(llm_config.get("reply_temperature", 0.75)),
+        autonomous_temperature=float(llm_config.get("autonomous_temperature", 0.7)),
+        dream_temperature=float(llm_config.get("dream_temperature", 0.9)),
         scheduled_max_tokens=int(llm_config.get("scheduled_max_tokens", 1000)),
         compress_max_tokens=int(llm_config.get("compress_max_tokens", 2000)),
         reply_timeout_sec=float(llm_config.get("reply_timeout_sec", 60)),

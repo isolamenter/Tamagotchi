@@ -6,7 +6,7 @@
 
 - 消息、卡片和召回按 `conversation_id` 隔离；会话处理位置决定哪些原文进入自动上下文，不代表原文被删除。
 - 超过配置阈值后异步压缩旧消息，保留最近窗口；阈值与窗口大小以 [`settings.toml`](../../config/settings.toml) 的 `memory` 段为准。
-- 卡片类型为 `reality`、`hearsay`、`imagination`；梦境不是现实承诺或共同经历。提示词给出语义约束，模型是否遵守仍需实际评测。
+- 卡片类型为 `reality`、`hearsay`、`imagination`；梦境不是现实承诺或共同经历。上下文压缩保留含人类原文与正常直接对话的双边互动为 `reality`（仍不绑定个人档案），梦境仍为 `imagination`，无来源、日记或纯 assistant 片段降为 `hearsay`。召回按卡片时间动态换算相对时间，并过滤低于 `memory.recall_min_similarity` 的低相关向量噪音。提示词给出语义约束，模型是否遵守仍需实际评测。
 - 卡片保存和处理位置更新位于同一数据库事务；embedding 在卡片成功存储后单独生成，失败不撤销卡片。
 - 召回将同会话的相关卡片和近期卡片去重合并；query embedding 失败时仍可使用近期卡片。
 - 向量按 provider、model 与维度匹配；切换 embedding 模型后不可假设旧向量兼容。

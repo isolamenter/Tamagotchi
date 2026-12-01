@@ -8,6 +8,8 @@ buffer_keep = 80
 compress_threshold = 200
 # RAG 召回时按相关性打分最多扫描这么多张最近卡片。
 recall_scan_max = 2000
+# 向量召回最低余弦相似度，过滤明显无关的记忆噪音。
+recall_min_similarity = 0.35
 # 有其他人物候选时，用一次小型语义路由理解无@称呼/代词；失败安全降级。
 identity_resolve_enabled = true
 identity_resolve_timeout_sec = 8
@@ -29,9 +31,10 @@ flush_max_count = 50
 [llm]
 # 普通回复 / 主动发言的 JSON 输出 token 上限。
 reply_max_tokens = 1200
-# 采样温度
-reply_temperature = 0.5
-autonomous_temperature = 0.5
+# 采样温度（日常回复与梦境更松弛自然，决策/路由/取证仍用低温）
+reply_temperature = 0.75
+autonomous_temperature = 0.7
+dream_temperature = 0.9
 # 日记 / 梦境还可能附带 image_prompt，JSON 输出需要更大上限。
 scheduled_max_tokens = 1000
 # 记忆压缩输出（一组卡片 JSON）的 token 上限。
@@ -71,9 +74,9 @@ scheduled_generation_timeout_sec = 90
 proactive_min_new_msgs = 1
 # 对外发言只考虑仍在进行的讨论，不把维护心跳长度当活跃证据。
 fresh_activity_sec = 180
-# 事件驱动主动插嘴开关与防抖（群友发消息时轻量快速判定并现场接梗）
+# 事件驱动主动插嘴开关与尾沿防抖（群友连续发几句时等说完再判断）
 event_interject_enabled = true
-event_interject_debounce_sec = 2.0
+event_interject_debounce_sec = 5.0
 # 直接回复（@ 对话）后的主动插嘴冷静期（秒）——防连珠炮，1分钟后群友热聊即可正常接梗
 reply_cooldown_sec = 60.0
 

@@ -163,7 +163,7 @@ class DeliveryService:
                         "alt": {"tag": "plain_text", "content": "梦境插图"},
                     }
                 )
-            message_id = await self.feishu.send_card(
+            source_message_id = await self.feishu.send_card(
                 chat_id, {"config": {"wide_screen_mode": True}, "elements": elements}
             )
             with self.conversations.db.connect() as conn:
@@ -172,21 +172,26 @@ class DeliveryService:
                     (
                         uuid.uuid4().hex,
                         conversation_id,
-                        message_id,
+                        source_message_id,
                         text,
                         image_key,
                         time.time(),
                     ),
                 )
         elif reply_to:
-            await self.feishu.reply_text(reply_to, text)
+            source_message_id = await self.feishu.reply_text(reply_to, text)
         else:
-            await self.feishu.send_text(chat_id, text)
+            source_message_id = await self.feishu.send_text(chat_id, text)
         # Text succeeds independently of the optional meme.
         message_id = await self.messages.append_message(
-            conversation_id, "assistant", text, source=source, reply_mode=mode
+            conversation_id,
+            "assistant",
+            text,
+            source=source,
+            reply_mode=mode,
+            source_message_id=source_message_id or "",
         )
-        self.runtime.last_style_ids[conversation_id] = set(example_ids)
+        self.runtime.record_style_ids(conversation_id, example_ids)
         await self.conversations.mutate_state(
             conversation_id,
             lambda s: {
@@ -220,7 +225,7 @@ class DeliveryService:
         await self.messages.append_message(
             conversation_id, "assistant", "【发送了一张图片】", source="manual"
         )
-        self.runtime.last_style_ids[conversation_id] = set()
+        self.runtime.record_style_ids(conversation_id, set())
         await self.conversations.mutate_state(
             conversation_id,
             lambda s: {

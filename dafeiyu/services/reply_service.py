@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import replace
 
 from dafeiyu.config import AppConfig
-from dafeiyu.domain.conversation import ConversationContext
+from dafeiyu.domain.conversation import ConversationContext, spoken_name
 from dafeiyu.domain.reply import GeneratedReply, reply_json_schema
 from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS, ContentBlockedError, LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
@@ -87,11 +88,46 @@ class ReplyService:
         )
         return recall + resolution
 
+    async def _remember_chat_type(self, conversation_id: int, chat_type: str) -> None:
+        normalized = "p2p" if chat_type == "p2p" else "group"
+        if self.runtime.chat_types.get(conversation_id) == normalized:
+            return
+        self.runtime.chat_types[conversation_id] = normalized
+        await self.system.set_sys_cache(f"chat_type:{conversation_id}", normalized)
+
+    async def _chat_type(self, conversation_id: int, items: list[IncomingMessage]) -> str:
+        if items and items[-1].chat_type:
+            return "p2p" if items[-1].chat_type == "p2p" else "group"
+        cached = self.runtime.chat_types.get(conversation_id)
+        if cached:
+            return cached
+        stored = await self.system.get_sys_cache(f"chat_type:{conversation_id}")
+        chat_type = "p2p" if stored == "p2p" else "group"
+        self.runtime.chat_types[conversation_id] = chat_type
+        return chat_type
+
+    async def _quoted_context(self, conversation_id: int, parent_id: str) -> str:
+        if not parent_id:
+            return ""
+        parent = await self.messages.find_by_source_message_id(conversation_id, parent_id)
+        if not parent or not (parent.get("content") or "").strip():
+            return ""
+        if parent.get("role") == "assistant":
+            who = self.config.character_name
+        else:
+            who = spoken_name(parent.get("sender_name") or "", parent.get("sender_open_id") or "")
+            who = who or "群友"
+        snippet = parent["content"].strip().replace("\n", " ")
+        if len(snippet) > 200:
+            snippet = snippet[:200] + "…"
+        return f"【引用 {who} 之前的消息：{snippet}】"
+
     async def generate(
         self, conversation_id: int, items: list[IncomingMessage], current_ids: set[int]
     ) -> GeneratedReply:
         web_search = self.config.llm_provider == "gemini"
         people: dict[str, str] = {}
+        chat_type = await self._chat_type(conversation_id, items)
         history, _ = await self.conversations.load_conversation_context(conversation_id)
         history = [row for row in history if row["id"] not in current_ids]
         query = "\n".join(item.text for item in items)
@@ -101,7 +137,7 @@ class ReplyService:
                 query,
                 scope="reply",
                 history=history,
-                exclude_ids=self.runtime.last_style_ids.get(conversation_id, set()),
+                exclude_ids=self.runtime.recent_style_ids(conversation_id),
             )
         )
         recall_task = asyncio.create_task(
@@ -114,33 +150,64 @@ class ReplyService:
             recall_task.cancel()
             await asyncio.gather(recall_task, style_task, return_exceptions=True)
             raise
-        messages = self.context.base_messages(self.config.system_prompt + recall, history, people)
+        messages = self.context.base_messages(
+            self.config.system_prompt + recall, history, people, chat_type=chat_type
+        )
+        json_prompt = (
+            self.config.json_output_prompt
+            if len(items) == 1
+            else self.config.json_output_prompt_no_meme
+        )
         messages.append(
             {
                 "role": "system",
                 "content": "\n".join(
-                    (
-                        self.config.json_output_prompt,
-                        style_text,
-                        self.config.persona_reinforcement,
+                    part
+                    for part in (
+                        json_prompt,
                         self.config.web_search_prompt if web_search else "",
                     )
+                    if part
                 ),
             }
         )
-        messages.extend(
-            {
-                "role": "user",
-                "content": self.context.wrap_user(
-                    item.text,
-                    item.sender_name,
-                    people=people,
-                    sender_open_id=item.sender_open_id,
-                    mentions=item.mentions,
-                ),
-            }
-            for item in items
+        last_ts = float(history[-1].get("ts") or 0.0) if history else 0.0
+        time_notice = self.context.current_time_notice(
+            chat_type=chat_type, last_message_ts=last_ts
         )
+        tail_parts = [
+            part
+            for part in (
+                time_notice,
+                style_text,
+                self.config.persona_reinforcement,
+            )
+            if part
+        ]
+        if tail_parts:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": "\n".join(tail_parts),
+                    "_gemini_inline": True,
+                }
+            )
+        for item in items:
+            quoted = await self._quoted_context(conversation_id, item.parent_id)
+            messages.append(
+                {
+                    "role": "user",
+                    "content": self.context.wrap_user(
+                        item.text,
+                        item.sender_name,
+                        people=people,
+                        sender_open_id=item.sender_open_id,
+                        mentions=item.mentions,
+                        chat_type=chat_type,
+                        quoted_context=quoted,
+                    ),
+                }
+            )
         content = await self.llm.chat_json(
             messages,
             max_tokens=self.config.reply_max_tokens,
@@ -206,6 +273,9 @@ class ReplyService:
             ):
                 await self.observer.flush_observer_buffer(conversation_id)
             if self.config.event_interject_enabled:
+                self.runtime.interject_deadlines[conversation_id] = (
+                    time.monotonic() + self.config.event_interject_debounce_sec
+                )
                 task = self.runtime.interject_tasks.get(conversation_id)
                 if task is None or task.done():
                     self.runtime.interject_tasks[conversation_id] = self.runtime.spawn(
@@ -213,6 +283,7 @@ class ReplyService:
                     )
             return
         conversation_id = await self.conversations.get_or_create_conversation(message.chat_id)
+        await self._remember_chat_type(conversation_id, message.chat_type)
         self.runtime.chat_pending_messages.setdefault(conversation_id, []).append(message)
         async with self.runtime.chat_lock(conversation_id):
             while self.runtime.chat_pending_messages.get(conversation_id):
@@ -301,7 +372,10 @@ class ReplyService:
                 )
                 reply = GeneratedReply(self.config.fallback_replies[fallback_key], "reaction")
         else:
-            reply = GeneratedReply(self.config.fallback_replies[last.fallback], "reaction")
+            fallback_text = self.config.fallback_replies.get(
+                last.fallback, self.config.fallback_replies["non_text"]
+            )
+            reply = GeneratedReply(fallback_text, "reaction")
         if reply.meme_tag and len(items) != 1:
             log.info(
                 "meme decision conversation=%d tag=%s result=ambiguous_batch",
@@ -332,7 +406,13 @@ class ReplyService:
             self.runtime.spawn(self.memory.compress_conversation_memory(conversation_id))
 
     async def maybe_event_interject(self, conversation_id: int, chat_id: str) -> None:
-        await asyncio.sleep(self.config.event_interject_debounce_sec)
+        while True:
+            deadline = self.runtime.interject_deadlines.get(conversation_id, 0.0)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(remaining)
+        self.runtime.interject_deadlines.pop(conversation_id, None)
         if self.runtime.chat_pending_messages.get(conversation_id):
             return
         await self.observer.flush_observer_buffer(conversation_id)

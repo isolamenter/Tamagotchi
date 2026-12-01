@@ -145,6 +145,26 @@ class IdentityRepository:
             return value
         return None
 
+    async def recent_assistant_replies(
+        self, cid: int, *, since_ts: float = 0.0, limit: int = 20
+    ) -> list[dict]:
+        """Read-only assistant chat context for diary tone; never eligible as evidence."""
+
+        def read():
+            with self.db.connect() as conn:
+                rows = conn.execute(
+                    "SELECT id, content, ts, source FROM messages "
+                    "WHERE conversation_id=? AND role='assistant' "
+                    "AND source IN ('direct','proactive') AND ts>? "
+                    "ORDER BY id DESC LIMIT ?",
+                    (cid, since_ts, limit),
+                ).fetchall()
+            items = [dict(r) for r in rows]
+            items.reverse()
+            return items
+
+        return await asyncio.to_thread(read)
+
     async def commit(
         self,
         cid: int,

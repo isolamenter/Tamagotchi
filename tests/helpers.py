@@ -139,9 +139,11 @@ class FakeFeishu:
 
     async def send_text(self, chat_id, text):
         self.record("text", chat_id, text)
+        return f"text-message-{len(self.calls)}"
 
     async def reply_text(self, message_id, text):
         self.record("reply", message_id, text)
+        return f"reply-message-{len(self.calls)}"
 
     async def send_image(self, chat_id, image_key):
         self.record("image", chat_id, image_key)

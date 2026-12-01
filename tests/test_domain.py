@@ -258,7 +258,9 @@ class StyleDomainTests(unittest.TestCase):
         self.assertNotRegex(config.persona_style_prompt, r"\d+\s*个汉字")
         self.assertNotRegex(config.persona_style_reinforcement, r"\d+\s*个汉字")
         self.assertEqual(config.reply_max_tokens, 1200)
-        self.assertEqual(config.reply_temperature, 0.5)
+        self.assertEqual(config.reply_temperature, 0.75)
+        self.assertEqual(config.autonomous_temperature, 0.7)
+        self.assertEqual(config.dream_temperature, 0.9)
 
     def test_semantic_retrieval_matches_paraphrase_without_keyword(self):
         target = next(item for item in self.style.examples if item["response"] == "困了 先眯一会儿")

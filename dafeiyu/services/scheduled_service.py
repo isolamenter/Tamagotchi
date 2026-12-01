@@ -89,6 +89,31 @@ class ScheduledService:
                 raise DiaryNotReady("今天的每日整理尚未产生日记，或没有合适内容")
             job.update(text=diary["text"], mode="normal", image_key="", example_ids=[])
         elif not job.get("text"):
+            recent_rows = await self.autonomous.messages.recent_messages(cid, limit=30)
+            human_recent = [r for r in recent_rows if r.get("role") == "user"][-10:]
+            dream_query = "\n".join(
+                (r.get("content") or "").strip()
+                for r in human_recent
+                if (r.get("content") or "").strip()
+            )[-600:] or event["instruction"]
+            dream_subjects = {r["sender_open_id"] for r in human_recent if r.get("sender_open_id")}
+            dream_subjects.update(
+                m["open_id"]
+                for r in human_recent
+                for m in (r.get("mentions") or ())
+                if isinstance(m, dict) and m.get("open_id")
+            )
+            prev_dreams = await self.autonomous.messages.recent_assistant_messages(
+                cid, sources=("dream",), limit=2
+            )
+            avoid_repeat = ""
+            if prev_dreams:
+                snippets = "\n".join(
+                    f"- {(row.get('content') or '').strip()[:120]}" for row in prev_dreams
+                )
+                avoid_repeat = (
+                    "\n【近期已讲过的梦境（请换全新场景与意象，避免重复套路）】\n" + snippets
+                )
             prompt = (
                 self.config.scheduled_event_prompt.format(
                     event_name=event["name"],
@@ -97,10 +122,17 @@ class ScheduledService:
                 )
                 + "\n"
                 + event.get("extra_prompt", "")
+                + avoid_repeat
             )
             reply, ids = await asyncio.wait_for(
                 self.autonomous.prepare_reply(
-                    cid, prompt, event["instruction"], max_tokens=self.config.scheduled_max_tokens
+                    cid,
+                    prompt,
+                    dream_query,
+                    max_tokens=self.config.scheduled_max_tokens,
+                    temperature=self.config.dream_temperature,
+                    subject_ids=dream_subjects or None,
+                    include_visual_spec=True,
                 ),
                 timeout=self.config.settings["autonomous"]["scheduled_generation_timeout_sec"],
             )

@@ -340,7 +340,11 @@ class MemoryService:
                         ]
                         if any(r["source"] == "dream" for r in sources):
                             card["kind"] = "imagination"
-                        elif not source_ids or any(r["role"] == "assistant" for r in sources):
+                        elif (
+                            not source_ids
+                            or any(r["source"] == "diary" for r in sources)
+                            or all(r["role"] == "assistant" for r in sources)
+                        ):
                             card["kind"] = "hearsay"
                 except Exception as exc:
                     log.warning(

@@ -136,7 +136,8 @@ def _strip_system_snippet(messages: list[dict], snippet: str) -> list[dict]:
 def _to_gemini_contents(messages: list[dict]) -> tuple[str, list[dict]]:
     """把 OpenAI 风格 [{role, content}] 转成 Gemini 的 (system_instruction, contents)。
 
-    - 所有 role=system 的消息拼成一段 system_instruction（按出现顺序换行连接）。
+    - 所有普通 role=system 的消息拼成一段 system_instruction（按出现顺序换行连接）。
+    - 带 _gemini_inline=True 的尾随提示保留在当前位置（作为 user 语境块），避免被前置稀释。
     - role=user → Gemini role "user"，role=assistant → "model"。
     - contents 用 dict 结构（genai SDK 直接接受），保证本函数不依赖 google-genai。
     """
@@ -147,7 +148,10 @@ def _to_gemini_contents(messages: list[dict]) -> tuple[str, list[dict]]:
         content = msg.get("content") or ""
         if role == "system":
             if content:
-                system_parts.append(content)
+                if msg.get("_gemini_inline"):
+                    contents.append({"role": "user", "parts": [{"text": content}]})
+                else:
+                    system_parts.append(content)
             continue
         gem_role = "model" if role == "assistant" else "user"
         contents.append({"role": gem_role, "parts": [{"text": content}]})
@@ -314,9 +318,12 @@ class LLMClient:
                     response_schema=response_schema,
                 )
             return content
+        openai_messages = [
+            {k: v for k, v in msg.items() if not k.startswith("_")} for msg in messages
+        ]
         resp = await self.client.chat.completions.create(
             model=model_name,
-            messages=messages,
+            messages=openai_messages,
             response_format={"type": "json_object"},
             **self._openai_completion_options(model_name, max_tokens, temperature),
         )
@@ -430,14 +437,14 @@ class LLMClient:
             raise ContentBlockedError(str(effective_block))
         return content, _is_clean_prose(raw_text, finish_reasons, effective_block)
 
-    # 图片描述（读图）上限：caption 是给主对话看的摘要，不是正文，短而够用。
-    caption_max_tokens = 150
+    # 图片描述（读图）上限：兼顾表情包文字、美食/画面氛围与报错截图关键信息。
+    caption_max_tokens = 250
     caption_temperature = 0.3
 
     async def describe_image(
         self, image_bytes: bytes, *, mime_type: str = "image/jpeg"
     ) -> str | None:
-        """看图并用一句话描述内容（中文，≤100字）。
+        """看图并用简洁中文描述内容（≤150字，保留图上关键文字）。
 
         复用 CHAT_MODEL（两边后端的主力 chat 模型都有 vision），失败安静返回 None。
         字节只在内存里过一遍，不落盘。
@@ -448,7 +455,11 @@ class LLMClient:
             mime_type = "image/png"
         elif image_bytes[:6] in (b"GIF87a", b"GIF89a"):
             mime_type = "image/gif"
-        prompt = "用中文一句话描述这张图片的内容（≤100字），只说看到了什么，不发挥。"
+        prompt = (
+            "用简洁中文描述这张图片（≤150字）：先说画面主体和气氛；"
+            "如果是表情包、聊天截图或报错截图，务必摘录图上可见的关键文字；"
+            "只描述看到的，不编造。"
+        )
         try:
             if self.provider == "gemini":
                 assert self._genai is not None

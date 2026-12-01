@@ -20,12 +20,15 @@ from dafeiyu.services.observer_service import ObserverService
 from dafeiyu.services.style_service import StyleService
 
 log = logging.getLogger("dafeiyu")
+PROACTIVE_REACTIONS = frozenset({"LAUGH", "THUMBSUP", "HEART", "APPLAUSE", "JIAYI", "SMILE", "OK"})
+PROACTIVE_REACTION_TIMEOUT_SEC = 2.0
 PARTICIPATION_JSON_SCHEMA = {
     "type": "object",
     "properties": {
         "should_speak": {"type": "boolean"},
         "reason": {"type": "string"},
         "topic": {"type": "string"},
+        "reaction": {"type": "string"},
     },
     "required": ["should_speak", "reason", "topic"],
 }
@@ -71,6 +74,15 @@ class AutonomousService:
             or now - state["last_reply_ts"] < self.config.proactive_reply_cooldown_sec
         )
 
+    async def _chat_type(self, conversation_id: int) -> str:
+        cached = self.runtime.chat_types.get(conversation_id)
+        if cached:
+            return cached
+        stored = await self.system.get_sys_cache(f"chat_type:{conversation_id}")
+        chat_type = "p2p" if stored == "p2p" else "group"
+        self.runtime.chat_types[conversation_id] = chat_type
+        return chat_type
+
     async def prepare_reply(
         self,
         conversation_id: int,
@@ -78,28 +90,51 @@ class AutonomousService:
         query: str,
         *,
         max_tokens: int,
+        temperature: float | None = None,
+        subject_ids: set[str] | None = None,
+        include_visual_spec: bool = False,
     ) -> tuple[GeneratedReply, frozenset[str]]:
+        chat_type = await self._chat_type(conversation_id)
         history, _ = await self.conversations.load_conversation_context(conversation_id)
         people: dict[str, str] = {}
-        recall = await self.memory.build_recall_block(conversation_id, query=query, people=people)
+        recall = await self.memory.build_recall_block(
+            conversation_id, query=query, subject_ids=subject_ids, people=people
+        )
         examples, ids = await self.style.render_examples_block(
             query,
             scope="proactive",
             history=history,
-            exclude_ids=self.runtime.last_style_ids.get(conversation_id, set()),
+            exclude_ids=self.runtime.recent_style_ids(conversation_id),
         )
-        messages = self.context.base_messages(self.config.system_prompt + recall, history, people)
+        base_system = self.config.system_prompt + recall
+        if include_visual_spec:
+            base_system += "\n\n" + self.config.persona_visual_prompt
+        messages = self.context.base_messages(base_system, history, people, chat_type=chat_type)
         messages.append(
             {
                 "role": "system",
-                "content": "\n".join(
-                    (
-                        self.config.json_output_prompt,
-                        examples,
-                        self.config.persona_reinforcement,
-                        prompt,
-                    )
-                ),
+                "content": self.config.json_output_prompt_no_meme,
+            }
+        )
+        last_ts = float(history[-1].get("ts") or 0.0) if history else 0.0
+        time_notice = self.context.current_time_notice(
+            chat_type=chat_type, last_message_ts=last_ts
+        )
+        tail_parts = [
+            part
+            for part in (
+                time_notice,
+                examples,
+                self.config.persona_reinforcement,
+                prompt,
+            )
+            if part
+        ]
+        messages.append(
+            {
+                "role": "system",
+                "content": "\n".join(tail_parts),
+                "_gemini_inline": True,
             }
         )
         messages.append({"role": "user", "content": "[系统触发] 按本次情境自然发言"})
@@ -107,8 +142,10 @@ class AutonomousService:
             await self.llm.chat_json(
                 messages,
                 max_tokens=max_tokens,
-                temperature=self.config.autonomous_temperature,
-                response_schema=reply_json_schema(include_image_prompt=True),
+                temperature=(
+                    self.config.autonomous_temperature if temperature is None else temperature
+                ),
+                response_schema=reply_json_schema(include_image_prompt=include_visual_spec),
             )
         )
         return reply, frozenset(ids)
@@ -123,11 +160,16 @@ class AutonomousService:
         source: str,
         max_tokens: int,
         extra_state: dict,
+        subject_ids: set[str] | None = None,
     ) -> tuple[str, dict]:
         # Scheduled content calls prepare_reply directly under its own longer limit.
         async with asyncio.timeout(self.config.reply_timeout_sec):
             reply, ids = await self.prepare_reply(
-                conversation_id, prompt, query, max_tokens=max_tokens
+                conversation_id,
+                prompt,
+                query,
+                max_tokens=max_tokens,
+                subject_ids=subject_ids,
             )
         return await self.send_reply(
             conversation_id,
@@ -188,7 +230,39 @@ class AutonomousService:
         ]
         return rows, fresh if len(fresh) >= self.config.proactive_min_new_msgs else []
 
-    async def participation_decision(self, rows: list[dict], state: dict) -> tuple[str, str] | None:
+    @staticmethod
+    def _recent_query_and_subjects(rows: list[dict]) -> tuple[str, set[str]]:
+        human_rows = [r for r in rows[-8:] if r.get("role") == "user"]
+        query = "\n".join(
+            (r.get("content") or "").strip() for r in human_rows if (r.get("content") or "").strip()
+        )[-1000:]
+        subjects = {r["sender_open_id"] for r in human_rows if r.get("sender_open_id")}
+        subjects.update(
+            m["open_id"]
+            for r in human_rows
+            for m in (r.get("mentions") or ())
+            if isinstance(m, dict) and m.get("open_id")
+        )
+        return query, subjects
+
+    async def _react_quietly(self, message_id: str, emoji: str) -> None:
+        if not message_id or emoji not in PROACTIVE_REACTIONS:
+            return
+        try:
+            async with asyncio.timeout(PROACTIVE_REACTION_TIMEOUT_SEC):
+                await self.delivery.feishu.add_reaction(message_id, emoji)
+        except Exception as exc:
+            log.warning("proactive reaction unavailable: %s", type(exc).__name__)
+
+    async def _decide_participation(
+        self,
+        rows: list[dict],
+        state: dict,
+        *,
+        conversation_id: int | None = None,
+        now: float | None = None,
+    ) -> tuple[tuple[str, str] | None, str]:
+        now = time.time() if now is None else now
         people: dict[str, str] = {}
         lines = [
             self.context.wrap_user(
@@ -203,6 +277,34 @@ class AutonomousService:
             else self.config.character_name + ": " + r["content"]
             for r in rows[-8:]
         ]
+        memory_hint = ""
+        if conversation_id is not None:
+            query, subjects = self._recent_query_and_subjects(rows)
+            if query:
+                try:
+                    memory_hint = await self.memory.build_recall_block(
+                        conversation_id,
+                        query=query,
+                        k_relevant=3,
+                        k_recent=1,
+                        subject_ids=subjects,
+                        people=people,
+                    )
+                except Exception as exc:
+                    log.warning("proactive recall unavailable: %s", type(exc).__name__)
+                    memory_hint = ""
+        clock = self.state_domain.format_local_clock(now)
+        user_payload = (
+            f"当前时间：{clock}\n"
+            + "最近群聊：\n"
+            + "\n".join(lines)
+            + (memory_hint[:1500] if memory_hint else "")
+            + "\n上次主动话题："
+            + state["last_proactive_topic"]
+            + "\n上次主动话题是否已被人回应："
+            + str(state["last_proactive_answered"])
+            + "\n若上次未获回应，避免语义重复；不要只比话题字面。只有新消息提供自然参与价值才说话。"
+        )
         data = json.loads(
             await self.llm.chat_json(
                 [
@@ -212,13 +314,7 @@ class AutonomousService:
                     },
                     {
                         "role": "user",
-                        "content": "最近群聊：\n"
-                        + "\n".join(lines)
-                        + "\n上次主动话题："
-                        + state["last_proactive_topic"]
-                        + "\n上次主动话题是否已被人回应："
-                        + str(state["last_proactive_answered"])
-                        + "\n若上次未获回应，避免语义重复；不要只比话题字面。只有新消息提供自然参与价值才说话。",
+                        "content": user_payload,
                     },
                 ],
                 max_tokens=250,
@@ -234,14 +330,28 @@ class AutonomousService:
         ):
             raise ValueError("invalid participation reason/topic")
         if data["should_speak"] is not True:
-            return None
+            reaction = str(data.get("reaction") or "").strip()
+            return None, reaction if reaction in PROACTIVE_REACTIONS else ""
         reason, topic = (
             str(data.get("reason") or "").strip(),
             str(data.get("topic") or "").strip(),
         )
         if not reason or not topic:
             raise ValueError("empty participation reason/topic")
-        return reason, topic
+        return (reason, topic), ""
+
+    async def participation_decision(
+        self,
+        rows: list[dict],
+        state: dict,
+        *,
+        conversation_id: int | None = None,
+        now: float | None = None,
+    ) -> tuple[str, str] | None:
+        decision, _reaction = await self._decide_participation(
+            rows, state, conversation_id=conversation_id, now=now
+        )
+        return decision
 
     async def evaluate_proactive_speaking(
         self, conversation_id: int, state: dict
@@ -256,10 +366,21 @@ class AutonomousService:
         await self.conversations.record_evaluation(conversation_id, None, now)
         try:
             async with asyncio.timeout(self.config.reply_timeout_sec):
-                decision = await self.participation_decision(rows, state)
+                decision, reaction = await self._decide_participation(
+                    rows, state, conversation_id=conversation_id, now=now
+                )
             await self.conversations.record_evaluation(
                 conversation_id, max(r["id"] for r in fresh), now
             )
+            if (
+                decision is None
+                and reaction
+                and fresh[-1].get("is_observer")
+                and not self.runtime.chat_pending_messages.get(conversation_id)
+            ):
+                target_mid = str(fresh[-1].get("source_message_id") or "").strip()
+                if target_mid:
+                    self.runtime.spawn(self._react_quietly(target_mid, reaction))
             return decision
         except Exception as exc:
             log.warning(
@@ -271,19 +392,33 @@ class AutonomousService:
             return None
 
     async def _proactive_locked(
-        self, conversation_id: int, chat_id: str, trigger: str, topic: str = ""
+        self,
+        conversation_id: int,
+        chat_id: str,
+        trigger: str,
+        topic: str = "",
+        *,
+        recent_query: str = "",
+        subject_ids: set[str] | None = None,
     ) -> tuple[str, dict]:
+        if not recent_query or subject_ids is None:
+            rows = await self.messages.recent_messages(conversation_id, limit=10)
+            inferred_query, inferred_subjects = self._recent_query_and_subjects(rows)
+            recent_query = recent_query or inferred_query
+            if subject_ids is None:
+                subject_ids = inferred_subjects
         return await self._speak(
             conversation_id,
             chat_id,
             self.config.proactive_prompt.format(trigger=trigger),
-            trigger,
+            recent_query or trigger,
             source="proactive",
             max_tokens=self.config.reply_max_tokens,
             extra_state={
                 "last_proactive_topic": topic,
                 "last_proactive_answered": False,
             },
+            subject_ids=subject_ids,
         )
 
     async def proactive_speak(

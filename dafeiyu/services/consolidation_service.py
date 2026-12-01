@@ -76,9 +76,7 @@ class ConsolidationService:
                 known = [{k: r[k] for k in ("subject_open_id", "alias", "status")} for r in known]
                 # Bound context independently of backlog or individual message size.
                 known_json = json.dumps(known, ensure_ascii=False)
-                side_budget = max(
-                    512, (options["max_context_chars"] - max_prompt_len - 2000) // 5
-                )
+                side_budget = max(512, (options["max_context_chars"] - max_prompt_len - 2000) // 5)
                 while len(known_json) > side_budget:
                     known.pop()
                     known_json = json.dumps(known, ensure_ascii=False)
@@ -157,20 +155,53 @@ class ConsolidationService:
                     raise ValueError("context budget cannot fit event metadata")
                 has_diary_eligible = bool(diary_event and any(e["diary_eligible"] for e in events))
                 prompt = base_prompt + (diary_suffix if has_diary_eligible else "")
-                request = json.dumps(
-                    {
-                        "known_aliases": known,
-                        "known_profiles": profiles,
-                        # Platform IDs are retained for persisted provenance, not model references.
-                        "events": [
-                            {k: v for k, v in event.items() if k != "source_message_id"}
-                            for event in events
-                        ],
-                        "diary_date": date,
-                        "diary_enabled": has_diary_eligible,
-                    },
-                    ensure_ascii=False,
-                )
+                payload = {
+                    "known_aliases": known,
+                    "known_profiles": profiles,
+                    # Platform IDs are retained for persisted provenance, not model references.
+                    "events": [
+                        {k: v for k, v in event.items() if k != "source_message_id"}
+                        for event in events
+                    ],
+                    "diary_date": date,
+                    "diary_enabled": has_diary_eligible,
+                }
+                if has_diary_eligible:
+                    existing_draft = await self.identities.diary_draft(cid)
+                    if (
+                        existing_draft
+                        and existing_draft.get("date") == date
+                        and existing_draft.get("text")
+                    ):
+                        # Optional diary context must never block the human evidence batch.
+                        candidate = {**payload, "existing_diary_draft": existing_draft["text"]}
+                        if (
+                            len(prompt) + len(json.dumps(candidate, ensure_ascii=False))
+                            <= options["max_context_chars"]
+                        ):
+                            payload = candidate
+                    assistant_rows = await self.identities.recent_assistant_replies(
+                        cid, since_ts=cycle_start, limit=20
+                    )
+                    if assistant_rows:
+                        budget_left = (
+                            options["max_context_chars"]
+                            - len(prompt)
+                            - len(json.dumps(payload, ensure_ascii=False))
+                            - 256
+                        )
+                        assistant_ctx = [
+                            {"ts": r["ts"], "content": (r["content"] or "")[:300]}
+                            for r in assistant_rows
+                        ]
+                        while (
+                            assistant_ctx
+                            and len(json.dumps(assistant_ctx, ensure_ascii=False)) > budget_left
+                        ):
+                            assistant_ctx.pop(0)
+                        if assistant_ctx:
+                            payload["assistant_context"] = assistant_ctx
+                request = json.dumps(payload, ensure_ascii=False)
                 if len(prompt) + len(request) > options["max_context_chars"]:
                     raise ValueError("context budget exceeded")
                 content = await asyncio.wait_for(
@@ -180,7 +211,7 @@ class ConsolidationService:
                             {"role": "user", "content": request},
                         ],
                         max_tokens=options["max_output_tokens"],
-                        temperature=0.2,
+                        temperature=0.35 if has_diary_eligible else 0.2,
                     ),
                     timeout=options["timeout_sec"],
                 )
