@@ -24,6 +24,7 @@ def make_config(db_path: str):
             "FEISHU_APP_ID": "app",
             "FEISHU_APP_SECRET": "secret",
             "CHAT_MODEL": "fixture-chat",
+            "DECISION_MODEL": "fixture-decision",
             "EMBED_MODEL": "fixture-embedding",
             "FEISHU_VERIFICATION_TOKEN": "verify-token",
             "OPENAI_BASE_URL": "https://example.invalid/v1",

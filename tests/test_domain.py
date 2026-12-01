@@ -423,6 +423,7 @@ class ConfigTests(unittest.TestCase):
                     "FEISHU_APP_ID": "app",
                     "FEISHU_APP_SECRET": "secret",
                     "CHAT_MODEL": "fixture-chat",
+                    "DECISION_MODEL": "fixture-decision",
                     "EMBED_MODEL": "fixture-embedding",
                     "OPENAI_BASE_URL": "https://example.invalid/v1",
                     "OPENAI_API_KEY": "key",
@@ -436,6 +437,7 @@ class ConfigTests(unittest.TestCase):
                 "FEISHU_APP_ID": "app",
                 "FEISHU_APP_SECRET": "secret",
                 "CHAT_MODEL": "fixture-chat",
+                "DECISION_MODEL": "fixture-decision",
                 "EMBED_MODEL": "fixture-embedding",
                 "FEISHU_VERIFICATION_TOKEN": "verify-token",
                 "LLM_PROVIDER": "gemini",
@@ -445,6 +447,22 @@ class ConfigTests(unittest.TestCase):
         )
         self.assertEqual(config.llm_provider, "gemini")
         self.assertEqual(config.openai_api_key, "")
+        self.assertEqual(config.decision_model, "fixture-decision")
+
+    def test_decision_model_is_required(self):
+        env = {
+            "FEISHU_APP_ID": "app",
+            "FEISHU_APP_SECRET": "secret",
+            "FEISHU_VERIFICATION_TOKEN": "verify-token",
+            "CHAT_MODEL": "fixture-chat",
+            "EMBED_MODEL": "fixture-embedding",
+            "OPENAI_BASE_URL": "https://example.invalid/v1",
+            "OPENAI_API_KEY": "key",
+        }
+        with self.assertRaisesRegex(KeyError, "DECISION_MODEL"):
+            load_config(env)
+        with self.assertRaisesRegex(ValueError, "DECISION_MODEL"):
+            load_config({**env, "DECISION_MODEL": " "})
 
     def test_reply_timeout_must_be_bounded(self):
         from tests.helpers import make_config

@@ -22,7 +22,7 @@ python -m pip install -r requirements-dev.txt
 cp .env.example .env
 ```
 
-按 [`.env.example`](.env.example) 填写 `.env`：飞书的 App ID、Secret、Verification Token，选择 `LLM_PROVIDER` 并填写对应 API Key，以及 `CHAT_MODEL`、`EMBED_MODEL`。`IMAGE_MODEL` 可空；独立的 `GM_TOKEN` 为空时管理 API 禁用。飞书启用加密回调时还须填写 `FEISHU_ENCRYPT_KEY`。生产仅需安装 `requirements.txt`。
+按 [`.env.example`](.env.example) 填写 `.env`：飞书的 App ID、Secret、Verification Token，选择 `LLM_PROVIDER` 并填写对应 API Key，以及 `CHAT_MODEL`、`DECISION_MODEL`、`EMBED_MODEL`。`DECISION_MODEL` 用于主动插话判断、梗图复核与人物指代路由，与 `CHAT_MODEL` 共用 provider 和 API 连接；其余文本生成仍使用 `CHAT_MODEL`。`IMAGE_MODEL` 可空；独立的 `GM_TOKEN` 为空时管理 API 禁用。飞书启用加密回调时还须填写 `FEISHU_ENCRYPT_KEY`。生产仅需安装 `requirements.txt`。
 
 `STATE_DB` 指向新文件或已完成迁移的 schema-3 数据库，父目录须存在。不要直接指向 schema 1/2 旧库；运行时不会自动升级。
 
@@ -80,7 +80,7 @@ python -m dafeiyu.tools.reembed --help
 
 已建立的会话会在本地 19:00 后整理新增人类聊天（包括旁听），同一次模型调用同时产出记忆与日记草稿，不需要群友说“记住我”或成功收到回复。平台 sender/mention ID 是人物键，别名不是；身份与个人信息按会话隔离。偏好、兴趣、沟通习惯和近期事件使用带原文证据、报告人、置信度和版本历史的记忆卡，不从日记或梦境生成事实。
 
-默认每会话每天最多 12 次整理调用，每次最多 500 条、64,000 字符上下文、6,000 输出 tokens、90 秒超时；首次启用时按 `initial_lookback_days`（默认 2 天）跳过过久远积压，仅整理近期与当天周期（自前一日 `19:00` 后起算），超长消息分段续读，无新增不调用。对话中需要理解不带 @ 的称呼/代词时，最多增加一次 300-token、8 秒的人物路由调用；不向路由模型提供全群个人事实。两者明确复用现有 `CHAT_MODEL`（不另选 provider/付费模型），可分别用 `consolidation.enabled` 和 `memory.identity_resolve_enabled` 关闭；没有其他人物候选时不做路由；有其他候选时仍做语义判断，因为 @ 对象可能只是收话人而不是问题主体。64,000 是输入字符预算，不是已验证的供应商 token 窗口保证。具体参数在 `settings.toml`；这些是运行时额外模型成本，不包含在离线测试中。
+默认每会话每天最多 12 次整理调用，每次最多 500 条、64,000 字符上下文、6,000 输出 tokens、90 秒超时；首次启用时按 `initial_lookback_days`（默认 2 天）跳过过久远积压，仅整理近期与当天周期（自前一日 `19:00` 后起算），超长消息分段续读，无新增不调用。对话中需要理解不带 @ 的称呼/代词时，最多增加一次 300-token、8 秒的人物路由调用；不向路由模型提供全群个人事实。每日整理使用 `CHAT_MODEL`，人物路由使用 `DECISION_MODEL`（共用 provider），可分别用 `consolidation.enabled` 和 `memory.identity_resolve_enabled` 关闭；没有其他人物候选时不做路由；有其他候选时仍做语义判断，因为 @ 对象可能只是收话人而不是问题主体。64,000 是输入字符预算，不是已验证的供应商 token 窗口保证。具体参数在 `settings.toml`；这些是运行时额外模型成本，不包含在离线测试中。
 
 整理本身不会向群聊发送消息。日记只从本轮周期（前一日 `19:00` 之后至今）人类原文挑一件事表达角色感受，素材不足可留空；分批全部完成后才可发布，发送时不再调用写作模型。草稿按会话/日期持久保存，失败与记忆、处理进度一起回滚。成功批次在下一轮心跳继续；失败或中断才按重试间隔退避，每日调用预算不变。关闭每日整理也会停止生成新日记；GM 日记操作仅发送已保存的当日日记，没有日记时提示不可发送。
 

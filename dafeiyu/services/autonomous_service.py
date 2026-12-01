@@ -222,6 +222,7 @@ class AutonomousService:
                     },
                 ],
                 max_tokens=250,
+                decision=True,
                 temperature=0.3,
                 response_schema=PARTICIPATION_JSON_SCHEMA,
             )

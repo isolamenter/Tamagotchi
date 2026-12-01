@@ -151,7 +151,11 @@ class GeminiSearchTests(unittest.IsolatedAsyncioTestCase):
         llm.provider = "gemini"
         llm.config = typing.cast(
             typing.Any,
-            SimpleNamespace(model_name="gemini-3.1-flash-lite", gemini_api_key="fixture-secret"),
+            SimpleNamespace(
+                model_name="gemini-3.1-flash-lite",
+                decision_model="fixture-gemini-decision",
+                gemini_api_key="fixture-secret",
+            ),
         )
         llm._types = SimpleNamespace(
             GenerateContentConfig=SimpleNamespace,
@@ -191,6 +195,10 @@ class GeminiSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(config.tools[0].google_search)
 
         await llm.chat_json(messages, max_tokens=128, temperature=0)
+        self.assertFalse(hasattr(generate.call_args.kwargs["config"], "tools"))
+
+        await llm.chat_json(messages, max_tokens=128, temperature=0, decision=True)
+        self.assertEqual(generate.call_args.kwargs["model"], "fixture-gemini-decision")
         self.assertFalse(hasattr(generate.call_args.kwargs["config"], "tools"))
 
     async def test_search_extracts_fenced_and_prose_wrapped_json_without_retry(self):
@@ -637,10 +645,12 @@ class EmbeddingBatchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DescribeImageTests(unittest.IsolatedAsyncioTestCase):
-    async def test_luna_uses_low_reasoning_for_chat_and_caption(self):
+    async def test_chat_caption_and_decision_use_selected_model_options(self):
         llm = LLMClient.__new__(LLMClient)
         llm.provider = "openai"
-        llm.config = replace(make_config(), model_name="gpt-6-luna")
+        llm.config = replace(
+            make_config(), model_name="gpt-6-luna", decision_model="fixture-decision"
+        )
         create = AsyncMock(
             return_value=SimpleNamespace(
                 choices=[
@@ -665,6 +675,23 @@ class DescribeImageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request["reasoning_effort"], "low")
             self.assertNotIn("max_tokens", request)
             self.assertNotIn("temperature", request)
+            self.assertEqual(request["model"], "gpt-6-luna")
+
+        await llm.chat_json([], max_tokens=128, temperature=0, decision=True)
+        decision = create.call_args.kwargs
+        self.assertEqual(decision["model"], "fixture-decision")
+        self.assertEqual(decision["max_tokens"], 128)
+        self.assertEqual(decision["temperature"], 0)
+        self.assertNotIn("reasoning_effort", decision)
+
+        llm.config = replace(llm.config, model_name="fixture-chat", decision_model="gpt-6-luna")
+        await llm.chat_json([], max_tokens=128, temperature=0, decision=True)
+        decision = create.call_args.kwargs
+        self.assertEqual(decision["model"], "gpt-6-luna")
+        self.assertEqual(decision["reasoning_effort"], "low")
+        self.assertEqual(decision["max_completion_tokens"], 128)
+        self.assertNotIn("temperature", decision)
+        self.assertNotIn("max_tokens", decision)
 
     async def test_openai_sends_data_url_and_returns_caption(self):
         seen = {}

@@ -11,7 +11,7 @@
 | [`services/`](dafeiyu/services/) | `incoming` 归一化输入；`reply` 直接回复；`observer` 批量旁听；`autonomous` 编排周期/事件检查与普通插话；`scheduled` 独立调度日记/梦境及持久化准备、发送状态；`consolidation` 整理记忆并生成日记草稿；`memory` 压缩/人物定向召回；`style` 选例；`delivery` 对外发送与发送后记录。 |
 | [`domain/`](dafeiyu/domain/) | 上下文包装、回复解析、状态规则、记忆格式/向量运算、风格与梗图选择规则；不直接访问飞书或数据库。 |
 | [`repositories/`](dafeiyu/repositories/) | 会话、消息、记忆/向量、风格索引、系统缓存的 SQL 与事务；表结构见 `schema.sql`。 |
-| [`integrations/`](dafeiyu/integrations/) | `FeishuClient` 封装飞书 API；`LLMClient` 封装聊天、embedding、识图和生图的 provider 差异。 |
+| [`integrations/`](dafeiyu/integrations/) | `FeishuClient` 封装飞书 API；`LLMClient` 封装聊天、embedding、识图和生图的 provider 差异；主动插话判断、梗图复核和人物指代路由使用独立 `DECISION_MODEL`，其他文本任务使用 `CHAT_MODEL`，共用 provider。 |
 | [`runtime.py`](dafeiyu/runtime.py) | 进程内会话锁、压缩锁、缓冲、防抖任务和后台任务跟踪，不是持久任务队列。 |
 | [`web/`](dafeiyu/web/)、[`tools/`](dafeiyu/tools/) | 无构建前端调用 `/gm/*`；离线迁移、重建向量、源码打包工具不由请求路由自动执行。 |
 

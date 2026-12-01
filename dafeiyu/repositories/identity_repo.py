@@ -388,6 +388,7 @@ class IdentityRepository:
                         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
                     ],
                     max_tokens=300,
+                    decision=True,
                     temperature=0.0,
                     response_schema={
                         "type": "object",

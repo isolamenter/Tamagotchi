@@ -55,6 +55,7 @@ class DiaryConsolidationTests(unittest.IsolatedAsyncioTestCase):
             await self.consolidate(self.draft(mid), [fact("alice", mid, "我喜欢红茶", "喜欢红茶")])
         )
         self.assertEqual(len(self.c.llm.calls), 1)
+        self.assertFalse(self.c.llm.call_options[0].get("decision", False))
         self.assertEqual(len(await self.c.memory_repo.recent_cards(self.cid, 10)), 1)
         stored = await self.daily.identities.diary(self.cid, DATE)
         self.assertEqual(stored["text"], self.draft(mid)["text"])

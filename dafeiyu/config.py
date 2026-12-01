@@ -21,6 +21,7 @@ class AppConfig:
     openai_base_url: str
     openai_api_key: str
     model_name: str
+    decision_model: str
     embed_model: str
     image_model: str
     llm_provider: str
@@ -157,6 +158,7 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
             env["OPENAI_API_KEY"] if llm_provider == "openai" else env.get("OPENAI_API_KEY", "")
         ),
         model_name=env["CHAT_MODEL"],
+        decision_model=env["DECISION_MODEL"],
         embed_model=env["EMBED_MODEL"],
         image_model=env.get("IMAGE_MODEL", ""),
         llm_provider=llm_provider,
@@ -261,6 +263,7 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         "FEISHU_APP_SECRET": config.feishu_app_secret,
         "FEISHU_VERIFICATION_TOKEN": config.feishu_verification_token,
         "CHAT_MODEL": config.model_name,
+        "DECISION_MODEL": config.decision_model,
         "EMBED_MODEL": config.embed_model,
     }
     if config.llm_provider == "gemini":

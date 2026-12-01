@@ -106,6 +106,7 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
             self.cid, [self.incoming("小林喜欢喝什么？")], set()
         )
         self.assertEqual(reply.text, "小林更喜欢茶。")
+        self.assertEqual([opts.get("decision", False) for opts in self.c.llm.call_options], [True, False])
         self.assertEqual(len(self.c.llm.calls), 2)
         routing = json.loads(self.c.llm.calls[0][-1]["content"])
         self.assertEqual(routing["current"][0]["mentions"], [])

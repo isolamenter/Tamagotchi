@@ -265,8 +265,8 @@ class LLMClient:
         vectors = await self.embed_texts([text], purpose=purpose)
         return vectors[0] if vectors else None
 
-    def _openai_completion_options(self, max_tokens: int, temperature: float) -> dict:
-        if self.config.model_name == "gpt-6-luna":
+    def _openai_completion_options(self, model_name: str, max_tokens: int, temperature: float) -> dict:
+        if model_name == "gpt-6-luna":
             # Luna uses the default temperature when reasoning is enabled.
             return {"max_completion_tokens": max_tokens, "reasoning_effort": "low"}
         return {"max_tokens": max_tokens, "temperature": temperature}
@@ -277,15 +277,18 @@ class LLMClient:
         *,
         max_tokens: int,
         temperature: float,
+        decision: bool = False,
         web_search: bool = False,
         response_schema: dict | None = None,
         search_prose_fallback: Callable[[str], str] | None = None,
     ) -> str:
         if web_search and self.provider != "gemini":
             raise ValueError("Web search requires the Gemini provider")
+        model_name = self.config.decision_model if decision else self.config.model_name
         if self.provider == "gemini":
             content, clean_prose = await self._gemini_chat(
                 messages,
+                model_name=model_name,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 json_mode=True,
@@ -303,6 +306,7 @@ class LLMClient:
                     _strip_system_snippet(
                         messages, getattr(self.config, "web_search_prompt", "")
                     ),
+                    model_name=model_name,
                     max_tokens=max_tokens,
                     temperature=temperature,
                     json_mode=True,
@@ -311,10 +315,10 @@ class LLMClient:
                 )
             return content
         resp = await self.client.chat.completions.create(
-            model=self.config.model_name,
+            model=model_name,
             messages=messages,
             response_format={"type": "json_object"},
-            **self._openai_completion_options(max_tokens, temperature),
+            **self._openai_completion_options(model_name, max_tokens, temperature),
         )
         if resp.choices[0].finish_reason == "length":
             raise RuntimeError("Model output exceeded token limit")
@@ -324,7 +328,7 @@ class LLMClient:
             log.warning(
                 "openai non-json response model=%s finish_reason=%s chars=%d "
                 "json_error=%r preview=%r",
-                self.config.model_name,
+                model_name,
                 resp.choices[0].finish_reason,
                 len(raw_text),
                 json_error,
@@ -338,6 +342,7 @@ class LLMClient:
         *,
         max_tokens: int,
         temperature: float,
+        model_name: str,
         json_mode: bool,
         web_search: bool = False,
         response_schema: dict | None = None,
@@ -357,7 +362,7 @@ class LLMClient:
             config_kwargs["tools"] = [self._types.Tool(google_search=self._types.GoogleSearch())]
         try:
             resp = await self._genai.aio.models.generate_content(
-                model=self.config.model_name,
+                model=model_name,
                 contents=contents,
                 config=self._types.GenerateContentConfig(**config_kwargs),
             )
@@ -367,7 +372,7 @@ class LLMClient:
                 message = message.replace(self.config.gemini_api_key, "[REDACTED]")
             log.warning(
                 "gemini request failed model=%s error=%s code=%s status=%s message=%r",
-                self.config.model_name,
+                model_name,
                 type(exc).__name__,
                 getattr(exc, "code", None),
                 getattr(exc, "status", None),
@@ -403,7 +408,7 @@ class LLMClient:
             "finish_messages=%s block_reason=%s part_kinds=%s search_queries=%d "
             "grounding_chunks=%d max_output_tokens=%d prompt_tokens=%s output_tokens=%s "
             "thought_tokens=%s total_tokens=%s chars=%d json_error=%r preview=%r",
-            self.config.model_name,
+            model_name,
             resp.response_id,
             web_search,
             finish_reasons,
@@ -476,7 +481,9 @@ class LLMClient:
                         ],
                     }
                 ],
-                **self._openai_completion_options(self.caption_max_tokens, self.caption_temperature),
+                **self._openai_completion_options(
+                    self.config.model_name, self.caption_max_tokens, self.caption_temperature
+                ),
             )
             return (resp.choices[0].message.content or "").strip() or None
         except Exception as exc:

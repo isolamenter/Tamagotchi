@@ -154,6 +154,7 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
                     )
         self.assertEqual(self.image_count(), 23)
         self.assertEqual(self.c.llm.chat_json.await_count, 23)
+        self.assertTrue(all(call.kwargs["decision"] for call in self.c.llm.chat_json.await_args_list))
 
     async def test_consecutive_same_and_alternating_tags_have_no_cooldown_or_gap(self):
         with patch("dafeiyu.services.delivery.time.time", return_value=1000):

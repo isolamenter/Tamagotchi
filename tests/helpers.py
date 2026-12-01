@@ -43,6 +43,7 @@ def make_config(db_path: str = "unused-fixture.db"):
             "FEISHU_APP_ID": "fixture",
             "FEISHU_APP_SECRET": "fixture",
             "CHAT_MODEL": "fixture-chat",
+            "DECISION_MODEL": "fixture-decision",
             "EMBED_MODEL": "fixture-embedding",
             "FEISHU_VERIFICATION_TOKEN": "verify-fixture",
             "GM_TOKEN": "admin-fixture",
@@ -57,11 +58,13 @@ class FakeLLM:
     def __init__(self):
         self.responses = deque()
         self.calls = []
+        self.call_options = []
         self.closed = False
         self.fail = False
 
     async def chat_json(self, messages, **kwargs):
         self.calls.append(messages)
+        self.call_options.append(kwargs)
         if self.fail:
             raise RuntimeError("fixture model failure")
         return (

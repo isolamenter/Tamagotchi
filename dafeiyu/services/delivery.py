@@ -59,6 +59,7 @@ class DeliveryService:
                 self.llm.chat_json(
                     self.config.meme_catalog.review_messages(tag, evidence, user, reply),
                     max_tokens=128,
+                    decision=True,
                     temperature=0,
                     response_schema={
                         "type": "object",
