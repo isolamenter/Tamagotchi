@@ -12,9 +12,9 @@ from unittest.mock import AsyncMock, patch
 from dafeiyu.config import ROOT_DIR, _load_toml
 from dafeiyu.domain.meme import MemeCatalog
 from dafeiyu.domain.reply import GeneratedReply
-from tests.helpers import container, event, make_config
+from tests.helpers import container, dialogue_decision, event, make_config, meme_selection
 
-APPROVED = '{"allow":true,"reason":"matched"}'
+APPROVED = meme_selection("eat_rice", "来吃饭")
 
 
 class MemeCatalogTests(unittest.TestCase):
@@ -31,7 +31,7 @@ class MemeCatalogTests(unittest.TestCase):
             {p.name for p in self.config.memes_dir.glob("*.png")},
         )
         for scene in enabled:
-            self.assertIn(scene["tag"] + "：", self.config.json_output_prompt)
+            self.assertNotIn(scene["tag"] + "：", self.config.json_output_prompt)
             self.assertGreaterEqual(len(scene["positive_examples"]), 2)
             self.assertGreaterEqual(len(scene["negative_examples"]), 3)
             for example in scene["positive_examples"]:
@@ -90,12 +90,13 @@ class MemeCatalogTests(unittest.TestCase):
         ]:
             with self.subTest(tag=tag):
                 self.assertEqual(self.catalog.rejection_reason(tag, user, user, reply), "")
-                payload = json.loads(
-                    self.catalog.review_messages(tag, user, user, reply)[1]["content"]
-                )
+                payload = json.loads(self.catalog.selection_messages(user, reply)[1]["content"])
                 self.assertEqual(payload["user_message"], user)
                 self.assertEqual(payload["final_reply"], reply)
-                self.assertEqual(payload["scene"]["caption"], self.catalog.scenes[tag]["caption"])
+                self.assertEqual(
+                    next(s["caption"] for s in payload["scenes"] if s["tag"] == tag),
+                    self.catalog.scenes[tag]["caption"],
+                )
 
     def test_invalid_optional_fields_keep_valid_text(self):
         for tag, evidence in [(None, None), ([], {}), ("hello", ["你好"])]:
@@ -105,7 +106,7 @@ class MemeCatalogTests(unittest.TestCase):
                 )
             )
             self.assertEqual(reply.text, "在呢")
-            self.assertEqual(reply.meme_evidence, "")
+            self.assertFalse(hasattr(reply, "meme_evidence"))
 
 
 class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
@@ -122,7 +123,7 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
     def image_count(self):
         return sum(c[0] == "image" for c in self.c.feishu.calls)
 
-    async def send(self, tag="eat_rice", **kwargs):
+    async def send(self, tag="eat_rice", *, selection=None, **kwargs):
         scene = self.c.config.meme_catalog.scenes.get(
             tag, self.c.config.meme_catalog.scenes["eat_rice"]
         )
@@ -133,9 +134,10 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         )
         options = dict(
             mode="reaction",
-            meme_tag=tag,
             meme_user_text=example["user"],
-            meme_evidence=example["evidence"],
+        )
+        self.c.llm.chat_json.return_value = (
+            selection if selection is not None else meme_selection(tag, example["evidence"])
         )
         text = kwargs.pop("text", example["reply"])
         options.update(kwargs)
@@ -154,7 +156,9 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
                     )
         self.assertEqual(self.image_count(), 23)
         self.assertEqual(self.c.llm.chat_json.await_count, 23)
-        self.assertTrue(all(call.kwargs["decision"] for call in self.c.llm.chat_json.await_args_list))
+        self.assertTrue(
+            all(call.kwargs["decision"] for call in self.c.llm.chat_json.await_args_list)
+        )
 
     async def test_consecutive_same_and_alternating_tags_have_no_cooldown_or_gap(self):
         with patch("dafeiyu.services.delivery.time.time", return_value=1000):
@@ -163,11 +167,10 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.image_count(), 20)
         self.assertEqual(sum(c[0] == "upload" for c in self.c.feishu.calls), 3)
 
-    async def test_hard_rejections_never_call_reviewer_or_upload(self):
+    async def test_hard_rejections_never_call_selector_or_upload(self):
         for options in [
-            dict(meme_evidence=""),
-            dict(meme_evidence="伪造证据"),
-            dict(meme_user_text="来吃饭，别发图", meme_evidence="来吃饭"),
+            dict(meme_user_text=""),
+            dict(meme_user_text="来吃饭，别发图"),
             dict(source="proactive"),
             dict(source="dream"),
             dict(source="manual"),
@@ -176,35 +179,40 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
             dict(mode="invalid"),
         ]:
             await self.send(**options)
-        await self.send("smug")
-        await self.send("../unsafe")
         self.c.llm.chat_json.assert_not_awaited()
         self.assertEqual(self.image_count(), 0)
 
-    async def test_rejected_review_preserves_text_and_logs_only_reason(self):
-        self.c.llm.chat_json.return_value = '{"allow":false,"reason":"target_mismatch"}'
+    async def test_unknown_disabled_and_fabricated_evidence_never_upload(self):
+        for raw in [
+            meme_selection("smug", "来吃饭"),
+            meme_selection("../unsafe", "来吃饭"),
+            meme_selection("eat_rice", "伪造证据"),
+            meme_selection("eat_rice", ""),
+        ]:
+            await self.send(selection=raw, meme_user_text="来吃饭")
+        self.assertEqual(self.image_count(), 0)
+
+    async def test_no_match_preserves_text_and_logs_only_reason(self):
         with self.assertLogs("dafeiyu", level="INFO") as logs:
-            await self.send(meme_user_text="他说来吃饭，不是在叫你", meme_evidence="来吃饭")
-        self.assertIn("result=target_mismatch", "\n".join(logs.output))
+            await self.send(selection=meme_selection(), meme_user_text="他说来吃饭，不是在叫你")
+        self.assertIn("result=no_match", "\n".join(logs.output))
         self.assertNotIn("他说来吃饭", "\n".join(logs.output))
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
         self.assertEqual(rows[-1]["meme_tag"], "")
         self.assertTrue(rows[-1]["content"])
         self.assertEqual(self.image_count(), 0)
 
-    async def test_non_boolean_inconsistent_and_malformed_review_never_allow(self):
+    async def test_inconsistent_and_malformed_selection_never_allow(self):
         for raw in [
             "{}",
             "[]",
             "not json",
-            '{"allow":"true","reason":"matched"}',
-            '{"allow":1,"reason":"matched"}',
-            '{"allow":true,"reason":"ambiguous"}',
-            '{"allow":false,"reason":"matched"}',
-            '{"allow":true}',
+            '{"meme_tag":1,"meme_evidence":"来吃饭","reason":"matched"}',
+            '{"meme_tag":"eat_rice","meme_evidence":"来吃饭","reason":"no_match"}',
+            '{"meme_tag":"","meme_evidence":"","reason":"matched"}',
+            '{"meme_tag":"eat_rice","reason":"matched"}',
         ]:
-            self.c.llm.chat_json.return_value = raw
-            await self.send()
+            await self.send(selection=raw)
         self.assertEqual(self.image_count(), 0)
 
     async def test_review_failure_timeout_and_retry_keep_text(self):
@@ -227,7 +235,7 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         async def approve(*args, **kwargs):
             self.assertEqual(self.c.feishu.calls[0][0], "text")
             self.assertEqual(self.image_count(), 0)
-            return APPROVED
+            return self.c.llm.chat_json.return_value
 
         self.c.llm.chat_json.side_effect = approve
         await self.send()
@@ -247,9 +255,9 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["meme_tag"] for r in rows], ["", "", "eat_rice"])
         self.assertEqual(self.image_count(), 1)
 
-    async def test_no_candidate_has_no_review_or_forced_picture(self):
-        await self.send(meme_tag="")
-        self.c.llm.chat_json.assert_not_awaited()
+    async def test_no_match_has_no_forced_picture(self):
+        await self.send(selection=meme_selection())
+        self.c.llm.chat_json.assert_awaited_once()
         self.assertEqual(self.image_count(), 0)
 
     async def test_full_reply_pipeline_generates_then_reviews_exact_final_reply(self):
@@ -259,22 +267,29 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
             "meme_tag": "hello",
             "meme_evidence": "你好",
         }
-        self.c.llm.chat_json.side_effect = [json.dumps(reply), APPROVED]
+        self.c.llm.chat_json.side_effect = [
+            dialogue_decision(["alice"]),
+            json.dumps(reply),
+            meme_selection("hello", "你好"),
+        ]
         await self.c.services.reply.handle_message_event(event("@_bot 你好"))
-        self.assertEqual(self.c.llm.chat_json.await_count, 2)
-        payload = json.loads(self.c.llm.chat_json.call_args_list[1].args[0][1]["content"])
+        self.assertEqual(self.c.llm.chat_json.await_count, 3)
+        payload = json.loads(self.c.llm.chat_json.call_args_list[2].args[0][1]["content"])
         self.assertEqual(payload["final_reply"], reply["reply"])
         self.assertEqual(self.image_count(), 1)
 
     async def test_merged_batch_does_not_review_or_send_meme(self):
-        self.c.llm.chat_json.return_value = json.dumps(
-            {
-                "reply_mode": "reaction",
-                "reply": "开饭！",
-                "meme_tag": "eat_rice",
-                "meme_evidence": "来吃饭",
-            }
-        )
+        self.c.llm.chat_json.side_effect = [
+            dialogue_decision(["alice", "bob"]),
+            json.dumps(
+                {
+                    "reply_mode": "reaction",
+                    "reply": "开饭！",
+                    "meme_tag": "eat_rice",
+                    "meme_evidence": "来吃饭",
+                }
+            ),
+        ]
         items = [
             await self.c.services.incoming.parse(event("@_bot 来吃饭")),
             await self.c.services.incoming.parse(
@@ -283,7 +298,7 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         ]
         async with self.c.runtime.chat_lock(self.cid):
             await self.c.services.reply._reply_batch(self.cid, items)
-        self.assertEqual(self.c.llm.chat_json.await_count, 1)
+        self.assertEqual(self.c.llm.chat_json.await_count, 2)
         self.assertEqual(self.image_count(), 0)
 
     async def test_concurrent_events_keep_existing_lock_and_allow_each_valid_reply(self):
@@ -292,8 +307,10 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         async def respond(messages, **kwargs):
             nonlocal generated
-            if "独立的梗图语境审核员" in messages[0]["content"]:
+            if "梗图选择与语境审核员" in messages[0]["content"]:
                 return APPROVED
+            if "只做本会话人物检索路由" in messages[0]["content"]:
+                return dialogue_decision(["alice"])
             generated += 1
             if generated == 1:
                 entered.set()

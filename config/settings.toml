@@ -10,7 +10,7 @@ compress_threshold = 200
 recall_scan_max = 2000
 # 向量召回最低余弦相似度，过滤明显无关的记忆噪音。
 recall_min_similarity = 0.35
-# 有其他人物候选时，用一次小型语义路由理解无@称呼/代词；失败安全降级。
+# 每批直接回复统一决策：人物、意图、回复策略、检索词与主动话题回应；失败仍正常生成。
 identity_resolve_enabled = true
 identity_resolve_timeout_sec = 8
 
@@ -21,7 +21,7 @@ debounce_sec = 1.5
 processing_reaction = "Typing"
 
 [meme]
-# 候选复核超时后只发文字；梗图没有时间冷却或回复间隔。
+# 文字发送后选图与语义审核超时仅保留文字；没有时间冷却或回复间隔。
 review_timeout_sec = 15
 
 [observer]

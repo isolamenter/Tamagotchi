@@ -276,6 +276,7 @@ class MemoryService:
                             ],
                             max_tokens=self.config.compress_max_tokens,
                             temperature=0.4,
+                            decision=True,
                             response_schema=MEMORY_COMPRESS_JSON_SCHEMA,
                         ),
                         timeout=self.config.consolidation["timeout_sec"],

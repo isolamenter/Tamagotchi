@@ -54,9 +54,34 @@ def make_config(db_path: str = "unused-fixture.db"):
     )
 
 
+def dialogue_decision(
+    subjects=(), *, ambiguous=False, intent="casual", mode="normal", query="", answered=False
+):
+    return json.dumps(
+        dict(
+            subject_ids=list(subjects),
+            ambiguous=ambiguous,
+            intent=intent,
+            reply_mode=mode,
+            memory_query=query,
+            proactive_answered=answered,
+        ),
+        ensure_ascii=False,
+    )
+
+
+def meme_selection(tag="", evidence=""):
+    return json.dumps(
+        dict(meme_tag=tag, meme_evidence=evidence, reason="matched" if tag else "no_match"),
+        ensure_ascii=False,
+    )
+
+
 class FakeLLM:
     def __init__(self):
         self.responses = deque()
+        self.decision_responses = deque()
+        self.meme_responses = deque()
         self.calls = []
         self.call_options = []
         self.closed = False
@@ -67,6 +92,18 @@ class FakeLLM:
         self.call_options.append(kwargs)
         if self.fail:
             raise RuntimeError("fixture model failure")
+        props = (kwargs.get("response_schema") or {}).get("properties", {})
+        if "memory_query" in props:
+            payload = json.loads(messages[-1]["content"])
+            explicit = {r["sender_open_id"] for r in payload["current"] if r.get("sender_open_id")}
+            explicit.update(m["open_id"] for r in payload["current"] for m in r.get("mentions", []))
+            return (
+                self.decision_responses.popleft()
+                if self.decision_responses
+                else dialogue_decision(sorted(explicit))
+            )
+        if "meme_evidence" in props:
+            return self.meme_responses.popleft() if self.meme_responses else meme_selection()
         return (
             self.responses.popleft()
             if self.responses
@@ -75,11 +112,18 @@ class FakeLLM:
                     "reply_mode": "reaction",
                     "reply": "在呢",
                     "speaker_name": "",
-                    "meme_tag": "",
                 },
                 ensure_ascii=False,
             )
         )
+
+    @property
+    def chat_calls(self):
+        return [
+            messages
+            for messages, opts in zip(self.calls, self.call_options, strict=True)
+            if not opts.get("decision")
+        ]
 
     async def embed_texts(self, texts, **kwargs):
         return [[1.0, 0.0, 0.0] for _ in texts]

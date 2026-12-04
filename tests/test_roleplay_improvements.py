@@ -123,7 +123,7 @@ class RoleplayImprovementTests(unittest.IsolatedAsyncioTestCase):
         ev = event("你好呀", chat_type="p2p", mention=False)
         ev["message"]["chat_id"] = "p2p-chat"
         await self.c.services.reply.handle_message_event(ev)
-        sent = self.c.llm.calls[-1]
+        sent = self.c.llm.chat_calls[-1]
         full = "\n".join(m["content"] for m in sent)
         self.assertIn("一对一私聊", full)
         self.assertIn("[私聊]", sent[-1]["content"])
@@ -142,7 +142,7 @@ class RoleplayImprovementTests(unittest.IsolatedAsyncioTestCase):
         ev = event("@_bot 这个靠谱吗？", message_id="child-msg-1")
         ev["message"]["parent_id"] = "parent-msg-1"
         await self.c.services.reply.handle_message_event(ev)
-        user_turn = self.c.llm.calls[-1][-1]["content"]
+        user_turn = self.c.llm.chat_calls[-1][-1]["content"]
         self.assertIn("【引用 阿青 之前的消息：周末打算去吃寿喜烧】", user_turn)
         rows = await self.c.message_repo.recent_messages(self.cid, 10)
         child = next(r for r in rows if r["source_message_id"] == "child-msg-1")
@@ -158,7 +158,7 @@ class RoleplayImprovementTests(unittest.IsolatedAsyncioTestCase):
         await self.c.services.reply.handle_message_event(followup)
         self.assertIn(
             f"【引用 {self.c.config.character_name} 之前的消息：",
-            self.c.llm.calls[-1][-1]["content"],
+            self.c.llm.chat_calls[-1][-1]["content"],
         )
 
     async def test_sticker_uses_dedicated_fallback_reply(self):
@@ -173,7 +173,7 @@ class RoleplayImprovementTests(unittest.IsolatedAsyncioTestCase):
             self.c.services.reply.handle_message_event(event("@_bot 第一条", message_id="b1")),
             self.c.services.reply.handle_message_event(event("@_bot 第二条", message_id="b2")),
         )
-        system = "\n".join(m["content"] for m in self.c.llm.calls[-1] if m["role"] == "system")
+        system = "\n".join(m["content"] for m in self.c.llm.chat_calls[-1] if m["role"] == "system")
         self.assertNotIn("【可选梗图场景目录】", system)
 
     async def test_rolling_style_window_excludes_multiple_recent_turns(self):

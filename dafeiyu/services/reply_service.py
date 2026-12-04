@@ -8,7 +8,7 @@ from dataclasses import replace
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext, spoken_name
-from dafeiyu.domain.reply import GeneratedReply, reply_json_schema
+from dafeiyu.domain.reply import ConversationDecision, GeneratedReply, reply_json_schema
 from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS, ContentBlockedError, LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
@@ -59,14 +59,22 @@ class ReplyService:
         history: list[dict],
         query: str,
         people: dict[str, str],
-    ) -> str:
+        state: dict,
+        quoted_contexts: list[str],
+    ) -> tuple[str, ConversationDecision]:
         subjects = {item.sender_open_id for item in items if item.sender_open_id}
         subjects.update(m["open_id"] for item in items for m in item.mentions)
-        resolution = ""
+        decision = ConversationDecision(subjects)
         if self.memory.identities is not None and self.config.settings.get("memory", {}).get(
             "identity_resolve_enabled", True
         ):
-            subjects, resolution = await self.memory.identities.resolve_subjects(
+            pending_topic = (
+                state["last_proactive_topic"]
+                if not state["last_proactive_answered"]
+                and any(item.sent_at > state["last_proactive_ts"] for item in items)
+                else ""
+            )
+            decision = await self.memory.identities.decide_conversation(
                 conversation_id,
                 self.llm,
                 [
@@ -74,19 +82,28 @@ class ReplyService:
                         "sender_open_id": item.sender_open_id,
                         "text": item.text[:1000],
                         "mentions": item.mentions,
+                        "quoted_context": quoted,
+                        "after_proactive": bool(
+                            pending_topic and item.sent_at > state["last_proactive_ts"]
+                        ),
                     }
-                    for item in items
+                    for item, quoted in zip(items, quoted_contexts, strict=True)
                 ],
                 history,
                 subjects,
+                prompt=self.config.dialogue_decision_prompt,
+                pending_topic=pending_topic,
                 timeout=float(
                     self.config.settings.get("memory", {}).get("identity_resolve_timeout_sec", 8)
                 ),
             )
         recall = await self.memory.build_recall_block(
-            conversation_id, query=query, subject_ids=subjects, people=people
+            conversation_id,
+            query=decision.memory_query or query,
+            subject_ids=decision.subject_ids,
+            people=people,
         )
-        return recall + resolution
+        return recall, decision
 
     async def _remember_chat_type(self, conversation_id: int, chat_type: str) -> None:
         normalized = "p2p" if chat_type == "p2p" else "group"
@@ -128,9 +145,12 @@ class ReplyService:
         web_search = self.config.llm_provider == "gemini"
         people: dict[str, str] = {}
         chat_type = await self._chat_type(conversation_id, items)
-        history, _ = await self.conversations.load_conversation_context(conversation_id)
+        history, state = await self.conversations.load_conversation_context(conversation_id)
         history = [row for row in history if row["id"] not in current_ids]
         query = "\n".join(item.text for item in items)
+        quoted_contexts = [
+            await self._quoted_context(conversation_id, item.parent_id) for item in items
+        ]
         # Style examples are independent of who is being discussed; recall is not.
         style_task = asyncio.create_task(
             self.style.render_examples_block(
@@ -141,23 +161,24 @@ class ReplyService:
             )
         )
         recall_task = asyncio.create_task(
-            self._recall(conversation_id, items, history, query, people)
+            self._recall(conversation_id, items, history, query, people, state, quoted_contexts)
         )
         try:
-            recall, (style_text, example_ids) = await asyncio.gather(recall_task, style_task)
+            (recall, decision), (style_text, example_ids) = await asyncio.gather(
+                recall_task, style_task
+            )
         except BaseException:
             style_task.cancel()
             recall_task.cancel()
             await asyncio.gather(recall_task, style_task, return_exceptions=True)
             raise
         messages = self.context.base_messages(
-            self.config.system_prompt + recall, history, people, chat_type=chat_type
+            self.config.system_prompt + recall + decision.notice,
+            history,
+            people,
+            chat_type=chat_type,
         )
-        json_prompt = (
-            self.config.json_output_prompt
-            if len(items) == 1
-            else self.config.json_output_prompt_no_meme
-        )
+        json_prompt = self.config.json_output_prompt
         messages.append(
             {
                 "role": "system",
@@ -172,15 +193,14 @@ class ReplyService:
             }
         )
         last_ts = float(history[-1].get("ts") or 0.0) if history else 0.0
-        time_notice = self.context.current_time_notice(
-            chat_type=chat_type, last_message_ts=last_ts
-        )
+        time_notice = self.context.current_time_notice(chat_type=chat_type, last_message_ts=last_ts)
         tail_parts = [
             part
             for part in (
                 time_notice,
                 style_text,
                 self.config.persona_reinforcement,
+                decision.guidance(),
             )
             if part
         ]
@@ -192,8 +212,7 @@ class ReplyService:
                     "_gemini_inline": True,
                 }
             )
-        for item in items:
-            quoted = await self._quoted_context(conversation_id, item.parent_id)
+        for item, quoted in zip(items, quoted_contexts, strict=True):
             messages.append(
                 {
                     "role": "user",
@@ -216,27 +235,11 @@ class ReplyService:
             response_schema=reply_json_schema(),
             search_prose_fallback=GeneratedReply.wrap_plain_text,
         )
-        reply = replace(GeneratedReply.parse(content), example_ids=frozenset(example_ids))
-        if reply.meme_tag:
-            reason = (
-                "ambiguous_batch"
-                if len(items) != 1
-                else self.config.meme_catalog.rejection_reason(
-                    reply.meme_tag, reply.meme_evidence, query, reply.text
-                )
-            )
-            if reason:
-                log.info(
-                    "meme candidate conversation=%d tag=%s result=%s",
-                    conversation_id,
-                    reply.meme_tag
-                    if reply.meme_tag in self.config.meme_catalog.scenes
-                    else "invalid",
-                    reason,
-                )
-                reply = replace(reply, meme_tag="", meme_evidence="")
-        else:
-            log.info("meme candidate conversation=%d tag=none result=no_candidate", conversation_id)
+        reply = replace(
+            GeneratedReply.parse(content),
+            example_ids=frozenset(example_ids),
+            proactive_answered=decision.proactive_answered,
+        )
         log.info(
             "reply generated conversation=%d mode=%s chars=%d",
             conversation_id,
@@ -347,10 +350,12 @@ class ReplyService:
                 )
         last = items[-1]
         valid = [item for item in items if not item.fallback]
+        generated = False
         if valid:
             try:
                 async with asyncio.timeout(self.config.reply_timeout_sec):
                     reply = await self.generate(conversation_id, valid, current_ids)
+                    generated = True
             except Exception as exc:
                 reason = ""
                 if isinstance(exc, json.JSONDecodeError):
@@ -376,13 +381,6 @@ class ReplyService:
                 last.fallback, self.config.fallback_replies["non_text"]
             )
             reply = GeneratedReply(fallback_text, "reaction")
-        if reply.meme_tag and len(items) != 1:
-            log.info(
-                "meme decision conversation=%d tag=%s result=ambiguous_batch",
-                conversation_id,
-                reply.meme_tag,
-            )
-            reply = replace(reply, meme_tag="", meme_evidence="")
         try:
             await self.delivery.send(
                 conversation_id,
@@ -390,9 +388,10 @@ class ReplyService:
                 reply.text,
                 reply_to=last.message_id if last.chat_type != "p2p" else "",
                 mode=reply.mode,
-                meme_tag=reply.meme_tag,
-                meme_evidence=reply.meme_evidence,
-                meme_user_text=items[0].text if len(items) == 1 else "",
+                meme_user_text=(items[0].evidence_text or "")
+                if generated and len(items) == 1
+                else "",
+                proactive_answered=reply.proactive_answered,
                 example_ids=reply.example_ids,
             )
         except Exception as exc:
@@ -409,11 +408,32 @@ class ReplyService:
         while True:
             deadline = self.runtime.interject_deadlines.get(conversation_id, 0.0)
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            await asyncio.sleep(remaining)
-        self.runtime.interject_deadlines.pop(conversation_id, None)
-        if self.runtime.chat_pending_messages.get(conversation_id):
-            return
-        await self.observer.flush_observer_buffer(conversation_id)
-        await self.autonomous.maybe_interject(conversation_id, chat_id)
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+                continue
+            self.runtime.interject_deadlines.pop(conversation_id, None)
+            if self.runtime.chat_pending_messages.get(conversation_id):
+                return
+            await self.observer.flush_observer_buffer(conversation_id)
+            if await self.autonomous.maybe_interject(conversation_id, chat_id):
+                return
+            # A follow-up arriving immediately after our reply can still be fresh when
+            # the normal cooldown ends. Reuse the same event task instead of bypassing it.
+            state = await self.conversations.load_conversation_state(conversation_id)
+            now = time.time()
+            delay = self.autonomous.cooldown_remaining(state, now)
+            if delay <= 0 or self.autonomous.state_domain.is_weekend_rest(now):
+                return
+            status = await self.conversations.evaluation_status(conversation_id)
+            _, fresh = await self.autonomous.fresh_activity(
+                conversation_id, state, status["until_id"], now
+            )
+            freshness = float(
+                self.config.settings.get("autonomous", {}).get("fresh_activity_sec", 180)
+            )
+            if not fresh or now + delay - fresh[-1]["ts"] >= freshness:
+                return
+            self.runtime.interject_deadlines[conversation_id] = max(
+                self.runtime.interject_deadlines.get(conversation_id, 0.0),
+                time.monotonic() + delay,
+            )

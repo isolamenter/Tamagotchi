@@ -6,8 +6,11 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from dafeiyu.integrations.llm_client import LLMClient
+from dafeiyu.services.memory_service import MEMORY_COMPRESS_JSON_SCHEMA
 from tests.helpers import container
 
 
@@ -63,7 +66,7 @@ class MemoryCompressionTests(unittest.IsolatedAsyncioTestCase):
 
                 async def model(messages, batches=batches, **kwargs):
                     chunk = messages[-1]["content"]
-                    rows = json.JSONDecoder().raw_decode(chunk[chunk.index("["):])[0]
+                    rows = json.JSONDecoder().raw_decode(chunk[chunk.index("[") :])[0]
                     batches.append(rows)
                     self.assertNotIn("群友-lice", chunk)
                     return '{"cards": []}'
@@ -87,13 +90,14 @@ class MemoryCompressionTests(unittest.IsolatedAsyncioTestCase):
         fragments = []
 
         async def model(messages, **kwargs):
+            self.assertIs(kwargs["decision"], True)
             self.assertLessEqual(
                 sum(len(m["content"]) for m in messages),
                 self.service.config.consolidation["max_context_chars"],
             )
             chunk = messages[-1]["content"].split("\n", 1)[-1]
             # The configured template surrounds the JSON with prose.
-            rows = json.JSONDecoder().raw_decode(chunk[chunk.index("["):])[0]
+            rows = json.JSONDecoder().raw_decode(chunk[chunk.index("[") :])[0]
             fragments.extend(rows)
             return json.dumps({"cards": [{"what": "保留约定", "source_ids": [mid]}]})
 
@@ -117,10 +121,12 @@ class MemoryCompressionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_later_fragment_never_saves_partial_cards_or_advances(self):
         mid, _ = await self.oversized_message()
-        self.c.llm.chat_json = AsyncMock(side_effect=[
-            json.dumps({"cards": [{"what": "第一段约定", "source_ids": [mid]}]}),
-            '{"cards": [null]}',
-        ])
+        self.c.llm.chat_json = AsyncMock(
+            side_effect=[
+                json.dumps({"cards": [{"what": "第一段约定", "source_ids": [mid]}]}),
+                '{"cards": [null]}',
+            ]
+        )
         await self.service.compress_conversation_memory(self.cid)
         self.assertEqual(self.c.llm.chat_json.await_count, 2)
         self.assertEqual((await self.state())[:2], (0, 1))
@@ -143,6 +149,46 @@ class MemoryCompressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 5)
         await self.service.compress_conversation_memory(self.cid)
         self.assertEqual(len(self.c.llm.calls), 1)
+
+    async def test_compression_decision_route_keeps_request_identical_with_same_model(self):
+        # Use the production client and the real compression service; fake only the
+        # provider endpoint. The current configuration has the same model in both roles.
+        llm = LLMClient.__new__(LLMClient)
+        llm.provider = "openai"
+        llm.config = replace(self.c.config, model_name="gpt-6-luna", decision_model="gpt-6-luna")
+        create = AsyncMock(
+            return_value=SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        finish_reason="stop", message=SimpleNamespace(content='{"cards": []}')
+                    )
+                ]
+            )
+        )
+        llm.client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        self.service.llm = llm
+        await self.service.compress_conversation_memory(self.cid)
+        decision_request = create.await_args.kwargs
+        self.assertEqual((await self.state())[:2], (self.ids[2], 0))
+        self.assertEqual(len(await self.c.message_repo.recent_messages(self.cid, 20)), 5)
+        await llm.chat_json(
+            decision_request["messages"],
+            max_tokens=self.service.config.compress_max_tokens,
+            temperature=0.4,
+            response_schema=MEMORY_COMPRESS_JSON_SCHEMA,
+        )
+        self.assertEqual(create.await_args.kwargs, decision_request)
+
+    async def test_compression_uses_decision_model_when_models_differ(self):
+        self.assertNotEqual(self.c.config.model_name, self.c.config.decision_model)
+        await self.compress('{"cards": []}')
+        opts = self.c.llm.call_options[0]
+        self.assertIs(opts["decision"], True)
+        self.assertEqual(opts["response_schema"], MEMORY_COMPRESS_JSON_SCHEMA)
+        self.assertEqual(opts["max_tokens"], self.service.config.compress_max_tokens)
+        self.assertEqual(opts["temperature"], 0.4)
 
     async def test_empty_success_resets_old_failures_instead_of_creating_fallback(self):
         with self.c.db.connect() as conn:

@@ -29,6 +29,8 @@ PARTICIPATION_JSON_SCHEMA = {
         "reason": {"type": "string"},
         "topic": {"type": "string"},
         "reaction": {"type": "string"},
+        "continuation": {"type": "boolean"},
+        "proactive_answered": {"type": "boolean"},
     },
     "required": ["should_speak", "reason", "topic"],
 }
@@ -63,16 +65,20 @@ class AutonomousService:
         self.conversation_tasks = {}
         self.scheduled = None
 
-    def cooling_down(self, state: dict, now: float) -> bool:
+    def cooldown_remaining(self, state: dict, now: float) -> float:
         delay = (
             self.config.proactive_cooldown_sec
             if state["last_proactive_answered"]
             else self.config.unanswered_cooldown_sec
         )
-        return (
-            now - state["last_proactive_ts"] < delay
-            or now - state["last_reply_ts"] < self.config.proactive_reply_cooldown_sec
+        return max(
+            0.0,
+            state["last_proactive_ts"] + delay - now,
+            state["last_reply_ts"] + self.config.proactive_reply_cooldown_sec - now,
         )
+
+    def cooling_down(self, state: dict, now: float) -> bool:
+        return self.cooldown_remaining(state, now) > 0
 
     async def _chat_type(self, conversation_id: int) -> str:
         cached = self.runtime.chat_types.get(conversation_id)
@@ -113,13 +119,11 @@ class AutonomousService:
         messages.append(
             {
                 "role": "system",
-                "content": self.config.json_output_prompt_no_meme,
+                "content": self.config.autonomous_json_output_prompt,
             }
         )
         last_ts = float(history[-1].get("ts") or 0.0) if history else 0.0
-        time_notice = self.context.current_time_notice(
-            chat_type=chat_type, last_message_ts=last_ts
-        )
+        time_notice = self.context.current_time_notice(chat_type=chat_type, last_message_ts=last_ts)
         tail_parts = [
             part
             for part in (
@@ -261,20 +265,24 @@ class AutonomousService:
         *,
         conversation_id: int | None = None,
         now: float | None = None,
-    ) -> tuple[tuple[str, str] | None, str]:
+        fresh_ids: set[int] | None = None,
+    ) -> tuple[tuple[str, str] | None, str, bool]:
         now = time.time() if now is None else now
         people: dict[str, str] = {}
         lines = [
-            self.context.wrap_user(
-                r["content"],
-                r["sender_name"],
-                is_observer=r.get("is_observer", False),
-                people=people,
-                sender_open_id=r.get("sender_open_id", ""),
-                mentions=r.get("mentions", ()),
+            ("[新消息] " if fresh_ids and r.get("id") in fresh_ids else "[较早消息] ")
+            + (
+                self.context.wrap_user(
+                    r["content"],
+                    r["sender_name"],
+                    is_observer=r.get("is_observer", False),
+                    people=people,
+                    sender_open_id=r.get("sender_open_id", ""),
+                    mentions=r.get("mentions", ()),
+                )
+                if r["role"] == "user"
+                else self.config.character_name + ": " + r["content"]
             )
-            if r["role"] == "user"
-            else self.config.character_name + ": " + r["content"]
             for r in rows[-8:]
         ]
         memory_hint = ""
@@ -317,7 +325,7 @@ class AutonomousService:
                         "content": user_payload,
                     },
                 ],
-                max_tokens=250,
+                max_tokens=350,
                 decision=True,
                 temperature=0.3,
                 response_schema=PARTICIPATION_JSON_SCHEMA,
@@ -329,16 +337,22 @@ class AutonomousService:
             not isinstance(data.get("reason"), str) or not isinstance(data.get("topic"), str)
         ):
             raise ValueError("invalid participation reason/topic")
+        continuation = data.get("continuation", False)
+        answered = data.get("proactive_answered", False)
+        if type(continuation) is not bool or type(answered) is not bool:
+            raise ValueError("invalid participation flags")
         if data["should_speak"] is not True:
             reaction = str(data.get("reaction") or "").strip()
-            return None, reaction if reaction in PROACTIVE_REACTIONS else ""
+            return None, reaction if reaction in PROACTIVE_REACTIONS else "", answered
         reason, topic = (
             str(data.get("reason") or "").strip(),
             str(data.get("topic") or "").strip(),
         )
         if not reason or not topic:
             raise ValueError("empty participation reason/topic")
-        return (reason, topic), ""
+        if continuation:
+            reason = "群友正在延续与你的对话，请直接接续回答：" + reason
+        return (reason, topic), "", answered
 
     async def participation_decision(
         self,
@@ -348,13 +362,13 @@ class AutonomousService:
         conversation_id: int | None = None,
         now: float | None = None,
     ) -> tuple[str, str] | None:
-        decision, _reaction = await self._decide_participation(
+        decision, _reaction, _answered = await self._decide_participation(
             rows, state, conversation_id=conversation_id, now=now
         )
         return decision
 
     async def evaluate_proactive_speaking(
-        self, conversation_id: int, state: dict
+        self, conversation_id: int, state: dict, *, allow_reaction: bool = True
     ) -> tuple[str, str] | None:
         status = await self.conversations.evaluation_status(conversation_id)
         now = time.time()
@@ -366,15 +380,25 @@ class AutonomousService:
         await self.conversations.record_evaluation(conversation_id, None, now)
         try:
             async with asyncio.timeout(self.config.reply_timeout_sec):
-                decision, reaction = await self._decide_participation(
-                    rows, state, conversation_id=conversation_id, now=now
+                decision, reaction, answered = await self._decide_participation(
+                    rows,
+                    state,
+                    conversation_id=conversation_id,
+                    now=now,
+                    fresh_ids={r["id"] for r in fresh},
                 )
+            if answered and state["last_proactive_topic"] and not state["last_proactive_answered"]:
+                await self.conversations.mutate_state(
+                    conversation_id, lambda s: {**s, "last_proactive_answered": True}
+                )
+                state["last_proactive_answered"] = True
             await self.conversations.record_evaluation(
                 conversation_id, max(r["id"] for r in fresh), now
             )
             if (
                 decision is None
                 and reaction
+                and allow_reaction
                 and fresh[-1].get("is_observer")
                 and not self.runtime.chat_pending_messages.get(conversation_id)
             ):
@@ -431,10 +455,20 @@ class AutonomousService:
     async def _maybe_interject_locked(
         self, conversation_id: int, chat_id: str, state: dict, now: float
     ) -> bool:
-        if self.state_domain.is_weekend_rest(now) or self.cooling_down(state, now):
+        if self.state_domain.is_weekend_rest(now):
             return False
-        evaluation = await self.evaluate_proactive_speaking(conversation_id, state)
-        if evaluation is None or self.runtime.chat_pending_messages.get(conversation_id):
+        cooling = self.cooling_down(state, now)
+        # During cooldown, only an outstanding proactive topic needs semantic acknowledgement.
+        if cooling and (state["last_proactive_answered"] or not state["last_proactive_topic"]):
+            return False
+        evaluation = await self.evaluate_proactive_speaking(
+            conversation_id, state, allow_reaction=not cooling
+        )
+        if (
+            evaluation is None
+            or self.cooling_down(state, now)
+            or self.runtime.chat_pending_messages.get(conversation_id)
+        ):
             return False
         await self._proactive_locked(conversation_id, chat_id, *evaluation)
         return True

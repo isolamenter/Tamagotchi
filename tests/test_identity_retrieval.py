@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 from dafeiyu.domain.consolidation import validate_result
 from dafeiyu.services.incoming import IncomingMessage
-from tests.helpers import container
+from tests.helpers import container, dialogue_decision
 
 REPLY = json.dumps({"reply_mode": "normal", "reply": "小林更喜欢茶。"}, ensure_ascii=False)
 
@@ -83,15 +83,19 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def route(self, response, *, current=None, history=None, fallback=None, timeout=1):
-        self.c.llm.responses.append(response if isinstance(response, str) else json.dumps(response))
-        return await self.identities.resolve_subjects(
+        self.c.llm.decision_responses.append(
+            response if isinstance(response, str) else json.dumps(response)
+        )
+        decision = await self.identities.decide_conversation(
             self.cid,
             self.c.llm,
             current or [{"sender_open_id": "alice", "text": "小林喜欢什么？", "mentions": []}],
             history or [],
             {"alice"} if fallback is None else fallback,
             timeout,
+            prompt=self.c.config.dialogue_decision_prompt,
         )
+        return decision.subject_ids, decision.notice
 
     async def test_plain_name_without_mention_routes_only_relevant_person_profile(self):
         self.seed_alias("alice", "阿丽")
@@ -99,14 +103,15 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         self.seed_alias("carol", "小陈")
         for subject in ("alice", "bob", "carol"):
             await self.seed_profile(subject, subject.upper() + "_PROFILE_FACT", vector=[1, 0, 0])
-        self.c.llm.responses.extend(
-            [json.dumps({"subject_ids": ["bob"], "ambiguous": False}), REPLY]
-        )
+        self.c.llm.decision_responses.append(dialogue_decision(["bob"], ambiguous=False))
+        self.c.llm.responses.append(REPLY)
         reply = await self.c.services.reply.generate(
             self.cid, [self.incoming("小林喜欢喝什么？")], set()
         )
         self.assertEqual(reply.text, "小林更喜欢茶。")
-        self.assertEqual([opts.get("decision", False) for opts in self.c.llm.call_options], [True, False])
+        self.assertEqual(
+            [opts.get("decision", False) for opts in self.c.llm.call_options], [True, False]
+        )
         self.assertEqual(len(self.c.llm.calls), 2)
         routing = json.loads(self.c.llm.calls[0][-1]["content"])
         self.assertEqual(routing["current"][0]["mentions"], [])
@@ -126,9 +131,8 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
             sender_open_id="alice",
             mentions=({"open_id": "bob", "name": "小林"},),
         )
-        self.c.llm.responses.extend(
-            [json.dumps({"subject_ids": ["bob"], "ambiguous": False}), REPLY]
-        )
+        self.c.llm.decision_responses.append(dialogue_decision(["bob"], ambiguous=False))
+        self.c.llm.responses.append(REPLY)
         await self.c.services.reply.generate(self.cid, [self.incoming("他最近喜欢什么？")], set())
         routing = json.loads(self.c.llm.calls[0][-1]["content"])
         self.assertIn("bob", routing["candidate_ids"])
@@ -141,9 +145,8 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         await self.seed_profile("alice", "ALICE_ARBITRARY_FACT")
         await self.seed_profile("bob", "BOB_ARBITRARY_FACT")
         await self.seed_profile("carol", "CAROL_ARBITRARY_FACT")
-        self.c.llm.responses.extend(
-            [json.dumps({"subject_ids": ["bob"], "ambiguous": True}), REPLY]
-        )
+        self.c.llm.decision_responses.append(dialogue_decision(["bob"], ambiguous=True))
+        self.c.llm.responses.append(REPLY)
         await self.c.services.reply.generate(self.cid, [self.incoming("小林平时喝什么？")], set())
         prompt = self.c.llm.calls[1][0]["content"]
         self.assertNotIn("ARBITRARY_FACT", prompt)
@@ -193,7 +196,7 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         await self.seed_profile("foreign", "FOREIGN_PRIVATE_FACT", cid=other)
         for subject in ("invented", "foreign"):
             with self.subTest(subject=subject):
-                ids, notice = await self.route({"subject_ids": [subject], "ambiguous": False})
+                ids, notice = await self.route(dialogue_decision([subject]))
                 self.assertEqual(ids, {"alice"})
                 self.assertIn("只采用明确当前", notice)
                 payload = self.c.llm.calls[-1][-1]["content"]
@@ -256,10 +259,10 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("CAROL_TIMEOUT_FACT", prompt)
         self.assertIn("人物路由暂不可用", prompt)
 
-    async def test_no_extra_routing_call_when_only_explicit_ids_are_available(self):
+    async def test_single_decision_even_when_only_explicit_ids_are_available(self):
         self.seed_alias("alice", "阿丽")
         self.seed_alias("bob", "小林")
-        result, notice = await self.identities.resolve_subjects(
+        decision = await self.identities.decide_conversation(
             self.cid,
             self.c.llm,
             [
@@ -271,10 +274,11 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
             ],
             [],
             {"alice", "bob"},
+            prompt=self.c.config.dialogue_decision_prompt,
         )
-        self.assertEqual(result, {"alice", "bob"})
-        self.assertEqual(notice, "")
-        self.assertEqual(self.c.llm.calls, [])
+        self.assertEqual(decision.subject_ids, {"alice", "bob"})
+        self.assertEqual(decision.notice, "")
+        self.assertEqual(len(self.c.llm.calls), 1)
 
     async def test_scoped_vector_ranking_before_topk_preserves_older_relevant_profile(self):
         wanted = await self.seed_profile(
@@ -420,8 +424,8 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mentioned_addressee_is_not_assumed_to_be_requested_profile_subject(self):
         self.seed_alias("charlie", "小陈")
-        self.c.llm.responses.append('{"subject_ids":["charlie"],"ambiguous":false}')
-        subjects, notice = await self.identities.resolve_subjects(
+        self.c.llm.decision_responses.append(dialogue_decision(["charlie"]))
+        decision = await self.identities.decide_conversation(
             self.cid,
             self.c.llm,
             [
@@ -433,7 +437,8 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
             ],
             [],
             {"alice", "bob"},
+            prompt=self.c.config.dialogue_decision_prompt,
         )
-        self.assertEqual(subjects, {"charlie"})
-        self.assertEqual(notice, "")
+        self.assertEqual(decision.subject_ids, {"charlie"})
+        self.assertEqual(decision.notice, "")
         self.assertEqual(len(self.c.llm.calls), 1)

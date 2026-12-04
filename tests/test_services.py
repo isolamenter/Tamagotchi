@@ -10,16 +10,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from dafeiyu.domain.reply import GeneratedReply
+from dafeiyu.domain.reply import ConversationDecision, GeneratedReply
 from dafeiyu.integrations.llm_client import LLMClient
-from tests.helpers import container, event
+from tests.helpers import container, event, meme_selection
 
 
 class ReplyContractTests(unittest.TestCase):
     def test_valid_contract(self):
         reply = GeneratedReply.parse('{"reply_mode":"reaction","reply":"确实","meme_tag":"smug"}')
         self.assertEqual(reply.text, "确实")
-        self.assertEqual(reply.meme_tag, "smug")
+        self.assertEqual(reply.mode, "reaction")
 
     def test_old_double_encoded_or_malformed_contract_is_rejected(self):
         for value in [
@@ -120,12 +120,17 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                     self.c.llm, "chat_json", AsyncMock(wraps=self.c.llm.chat_json)
                 ) as chat:
                     await self.c.services.reply.handle_message_event(event("@_bot 你好"))
-                    self.assertEqual(chat.await_count, 1)
-                    self.assertEqual(chat.call_args.kwargs["web_search"], provider == "gemini")
-                    system = "\n".join(
-                        m["content"] for m in chat.call_args.args[0] if m["role"] == "system"
+                    self.assertEqual(chat.await_count, 3)
+                    generation = next(
+                        call for call in chat.call_args_list if not call.kwargs.get("decision")
                     )
-                    self.assertEqual(self.c.config.web_search_prompt in system, provider == "gemini")
+                    self.assertEqual(generation.kwargs["web_search"], provider == "gemini")
+                    system = "\n".join(
+                        m["content"] for m in generation.args[0] if m["role"] == "system"
+                    )
+                    self.assertEqual(
+                        self.c.config.web_search_prompt in system, provider == "gemini"
+                    )
 
     async def test_concurrent_messages_are_not_duplicated_or_attributed_to_last_user(
         self,
@@ -137,7 +142,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 event("@_bot 第二段", sender="bob", message_id="message-2")
             ),
         )
-        request = self.c.llm.calls[0]
+        request = self.c.llm.chat_calls[0]
         users = [m["content"] for m in request if m["role"] == "user"]
         self.assertEqual(sum("第一段" in m for m in users), 1)
         self.assertEqual(sum("第二段" in m for m in users), 1)
@@ -204,7 +209,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.c.services.memory.identities = None
         await self.c.services.reply.handle_message_event(event("@_bot 搓澡疼不疼"))
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
-        self.assertEqual(rows[-1]["content"], "如果是第一次去或者师傅下手重的话，确实可能会有点疼。")
+        self.assertEqual(
+            rows[-1]["content"], "如果是第一次去或者师傅下手重的话，确实可能会有点疼。"
+        )
         self.assertEqual(generate.await_count, 1)
 
         generate.reset_mock()
@@ -218,7 +225,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             )
         ]
         with self.assertLogs("dafeiyu", level="WARNING") as captured:
-            await self.c.services.reply.handle_message_event(event("@_bot 敏感话题", message_id="m2"))
+            await self.c.services.reply.handle_message_event(
+                event("@_bot 敏感话题", message_id="m2")
+            )
         self.assertIn("error=ContentBlockedError", "\n".join(captured.output))
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
         self.assertEqual(rows[-1]["content"], self.c.config.fallback_replies["content_blocked"])
@@ -230,21 +239,21 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_text_failure_never_sends_meme_or_records_assistant(self):
         self.c.feishu.fail = "text"
         with self.assertRaises(RuntimeError):
-            await self.c.services.delivery.send(self.cid, "chat-fixture", "hello", meme_tag="smug")
+            await self.c.services.delivery.send(
+                self.cid, "chat-fixture", "hello", meme_user_text="你好"
+            )
         self.assertEqual(await self.c.message_repo.recent_messages(self.cid, 20), [])
         self.assertFalse(self.c.feishu.calls)
 
     async def test_meme_failures_keep_successful_text(self):
         for failure in ["upload", "image"]:
-            self.c.llm.responses.append('{"allow":true,"reason":"matched"}')
+            self.c.llm.meme_responses.append(meme_selection("eat_rice", "来吃饭"))
             self.c.feishu.fail = failure
             await self.c.services.delivery.send(
                 self.cid,
                 "chat-fixture",
                 "开饭！",
                 mode="reaction",
-                meme_tag="eat_rice",
-                meme_evidence="来吃饭",
                 meme_user_text="来吃饭",
             )
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
@@ -252,7 +261,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(r["meme_tag"] == "" for r in rows))
 
     async def test_consecutive_approved_memes_are_sent_and_upload_is_cached(self):
-        self.c.llm.responses.extend(['{"allow":true,"reason":"matched"}'] * 11)
+        self.c.llm.meme_responses.extend([meme_selection("eat_rice", "来吃饭")] * 11)
         for index in range(11):
             with patch("dafeiyu.services.delivery.time.time", return_value=1000 + index * 301):
                 await self.c.services.delivery.send(
@@ -260,8 +269,6 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                     "chat-fixture",
                     "开饭！",
                     mode="reaction",
-                    meme_tag="eat_rice",
-                    meme_evidence="来吃饭",
                     meme_user_text="来吃饭",
                 )
         calls = self.c.feishu.calls
@@ -274,8 +281,6 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             "chat-fixture",
             "开饭！",
             mode="substantive",
-            meme_tag="eat_rice",
-            meme_evidence="来吃饭",
             meme_user_text="来吃饭",
         )
         self.assertEqual([call[0] for call in self.c.feishu.calls], ["text"])
@@ -395,7 +400,7 @@ class DisplayNameTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     def prompt(self):
-        return "\n".join(m["content"] for m in self.c.llm.calls[-1])
+        return "\n".join(m["content"] for m in self.c.llm.chat_calls[-1])
 
     async def test_group_display_name_is_cached_presentation_not_identity(self):
         self.c.feishu.member_names = {"alice": "小夏"}
@@ -450,7 +455,6 @@ class DisplayNameTests(unittest.IsolatedAsyncioTestCase):
         # Timeout is cached too; following messages need no external lookup.
         self.c.feishu.chat_member_names = AsyncMock(side_effect=AssertionError("cache miss"))
         await self.c.services.reply.handle_message_event(event("@_bot 再来", message_id="second"))
-
 
 
 class ProcessingFeedbackTests(unittest.IsolatedAsyncioTestCase):
@@ -526,19 +530,19 @@ class ProcessingFeedbackTests(unittest.IsolatedAsyncioTestCase):
 
         async def resolve(*args, **kwargs):
             await asyncio.wait_for(style_started.wait(), 1)
-            return {"resolved"}, "\n【路由】"
+            return ConversationDecision({"resolved"}, "\n【路由】")
 
         async def recall(conversation_id, *, query, subject_ids, people):
             recalled.append(subject_ids)
             return ""
 
         self.c.services.style.render_examples_block = style
-        self.c.services.memory.identities.resolve_subjects = resolve
+        self.c.services.memory.identities.decide_conversation = resolve
         self.c.services.memory.build_recall_block = recall
         reply = await self.c.services.reply.generate(self.cid, [await self.message()], set())
         self.assertEqual(reply.text, "在呢")
         self.assertEqual(recalled, [{"resolved"}])
-        self.assertIn("【路由】", self.c.llm.calls[-1][0]["content"])
+        self.assertIn("【路由】", "\n".join(m["content"] for m in self.c.llm.chat_calls[-1]))
 
     async def test_recall_failure_cancels_style_retrieval(self):
         cancelled = asyncio.Event()
@@ -559,7 +563,7 @@ class ProcessingFeedbackTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await self.c.services.reply.generate(self.cid, [await self.message()], set())
         self.assertTrue(cancelled.is_set())
-        self.assertEqual(self.c.llm.calls, [])
+        self.assertEqual(self.c.llm.chat_calls, [])
 
     async def test_slow_reaction_add_and_delete_do_not_hold_conversation_lock(self):
         original_add = self.c.feishu.add_reaction
@@ -588,7 +592,8 @@ class ProcessingFeedbackTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(
                 self.c.services.reply.handle_message_event(
                     event("@_bot 第二条", message_id="second")
-                ), 1
+                ),
+                1,
             )
             self.assertEqual(sum(call[0] == "reply" for call in self.c.feishu.calls), 2)
             self.assertFalse(self.c.runtime.chat_lock(self.cid).locked())
@@ -632,7 +637,7 @@ class ProcessingFeedbackTests(unittest.IsolatedAsyncioTestCase):
                 self.c.services.reply.generate(self.cid, [await self.message()], set()), 1
             )
         self.assertTrue(cancelled.is_set())
-        self.assertEqual(self.c.llm.calls, [])
+        self.assertEqual(self.c.llm.chat_calls, [])
 
     async def test_generation_cancellation_stops_both_retrieval_branches(self):
         started = [asyncio.Event(), asyncio.Event()]

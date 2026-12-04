@@ -56,9 +56,7 @@ class SemanticSceneGateTests(unittest.TestCase):
         ]:
             with self.subTest(text=text):
                 self.assertTrue(example_allowed(card, text, card=True))
-        self.assertTrue(
-            example_allowed({"intent": "debug"}, "这个 bug 让我很难受，帮我分析一下")
-        )
+        self.assertTrue(example_allowed({"intent": "debug"}, "这个 bug 让我很难受，帮我分析一下"))
 
     def test_semantic_scores_still_select_or_reject_normal_examples(self):
         style = style_fixture()
@@ -112,10 +110,10 @@ class SemanticSceneGateTests(unittest.TestCase):
         catalog = catalog_fixture()
         user = "你好，我很难过"
         self.assertEqual(catalog.rejection_reason("hello", "你好", user, "我在呢"), "")
-        payload = json.loads(catalog.review_messages("hello", "你好", user, "我在呢")[1]["content"])
-        self.assertEqual(payload["scene"]["allowed_contexts"], ["casual"])
+        payload = json.loads(catalog.selection_messages(user, "我在呢")[1]["content"])
+        self.assertEqual(payload["scenes"][0]["allowed_contexts"], ["casual"])
         self.assertEqual(payload["user_message"], user)
-        self.assertIn("有任何不确定就拒绝", catalog.review_messages("hello", "你好", user, "我在呢")[0]["content"])
+        self.assertIn("歧义、无合适图", catalog.selection_messages(user, "我在呢")[0]["content"])
 
     def test_image_opt_out_evidence_and_enabled_tag_remain_hard_gates(self):
         catalog = catalog_fixture()
@@ -127,7 +125,9 @@ class SemanticSceneGateTests(unittest.TestCase):
         ]:
             with self.subTest(user=user, evidence=evidence):
                 self.assertEqual(catalog.rejection_reason("hello", evidence, user, "在呢"), reason)
-        self.assertEqual(catalog.rejection_reason("missing", "你好", "你好", "在呢"), "disabled_tag")
+        self.assertEqual(
+            catalog.rejection_reason("missing", "你好", "你好", "在呢"), "disabled_tag"
+        )
 
 
 class SemanticMemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
@@ -137,22 +137,22 @@ class SemanticMemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.delivery = DeliveryService.__new__(DeliveryService)
         self.delivery.config = SimpleNamespace(meme_catalog=catalog_fixture())
         self.delivery.messages = SimpleNamespace(set_meme_tag=AsyncMock())
-        self.delivery._review_meme = AsyncMock(return_value="context_mismatch")
+        self.delivery._select_meme = AsyncMock(return_value=("", "", "no_match"))
         self.delivery._send_meme = AsyncMock(return_value=True)
 
     async def test_semantic_rejection_keeps_image_unsent(self):
         await self.delivery._maybe_send_meme(
-            1, "fixture", 1, "我在呢", "direct", "normal", "hello", "你好", "你好，我很难过"
+            1, "fixture", 1, "我在呢", "direct", "normal", "你好，我很难过"
         )
-        self.delivery._review_meme.assert_awaited_once()
+        self.delivery._select_meme.assert_awaited_once()
         self.delivery._send_meme.assert_not_awaited()
         self.delivery.messages.set_meme_tag.assert_not_awaited()
 
     async def test_substantive_reply_never_reaches_review_or_image_send(self):
         await self.delivery._maybe_send_meme(
-            1, "fixture", 1, "先检查日志", "direct", "substantive", "hello", "你好", "你好，查下报错"
+            1, "fixture", 1, "先检查日志", "direct", "substantive", "你好，查下报错"
         )
-        self.delivery._review_meme.assert_not_awaited()
+        self.delivery._select_meme.assert_not_awaited()
         self.delivery._send_meme.assert_not_awaited()
 
 

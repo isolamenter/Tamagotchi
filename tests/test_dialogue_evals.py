@@ -9,7 +9,13 @@ from collections import Counter
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from dafeiyu.domain.conversation import ConversationContext
+from dafeiyu.domain.memory import MemoryDomain
+from dafeiyu.domain.state import StateDomain
+from dafeiyu.domain.style import StyleDomain
+from evals.replay import run_proactive_case, run_reply_case
 from evals.review import DEFAULT_CASES, main, make_review_sheet, validate_cases
+from tests.helpers import FakeLLM, make_config
 
 
 class DialogueEvalFixtureTests(unittest.TestCase):
@@ -97,6 +103,46 @@ class DialogueEvalFixtureTests(unittest.TestCase):
             self.assertEqual(main(["--cases", str(path)]), 1)
             path.write_text("not json", encoding="utf-8")
             self.assertEqual(main(["--cases", str(path)]), 1)
+
+
+class DialogueReplayPipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_all_synthetic_cases_execute_with_fake_model_only(self):
+        config = make_config()
+        context = ConversationContext(config)
+        memory = MemoryDomain(config)
+        style = StyleDomain(config)
+        state = StateDomain(config)
+        for case in json.loads(DEFAULT_CASES.read_text())["cases"]:
+            with self.subTest(case=case["id"]):
+                llm = FakeLLM()
+                if case["stage"] == "reply":
+                    result = await run_reply_case(
+                        case, config, llm, context, memory, style, now=1800000000
+                    )
+                    self.assertEqual(
+                        [x.get("decision", False) for x in llm.call_options], [True, False, True]
+                    )
+                    self.assertEqual(result["decision"]["intent"], "casual")
+                    self.assertEqual(result["meme_selection"]["reason"], "no_match")
+                else:
+                    llm.responses.append(
+                        json.dumps(
+                            {
+                                "should_speak": False,
+                                "reason": "",
+                                "topic": "",
+                                "continuation": False,
+                                "proactive_answered": False,
+                            }
+                        )
+                    )
+                    result = await run_proactive_case(
+                        case, config, llm, context, state, now=1800000000
+                    )
+                    self.assertEqual(len(llm.calls), 1)
+                    self.assertIn("[新消息]", llm.calls[0][-1]["content"])
+                # This only asserts execution/JSON contracts, not the semantic rubrics.
+                self.assertTrue(result["contract_ok"])
 
 
 if __name__ == "__main__":

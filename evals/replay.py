@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,11 +25,14 @@ from dafeiyu.config import AppConfig, load_config  # noqa: E402
 from dafeiyu.domain.consolidation import PROMPT as CONSOLIDATION_PROMPT  # noqa: E402
 from dafeiyu.domain.consolidation import validate_result  # noqa: E402
 from dafeiyu.domain.conversation import ConversationContext  # noqa: E402
+from dafeiyu.domain.meme import MEME_SELECTION_SCHEMA  # noqa: E402
 from dafeiyu.domain.memory import MemoryDomain  # noqa: E402
-from dafeiyu.domain.reply import GeneratedReply, reply_json_schema  # noqa: E402
+from dafeiyu.domain.reply import ConversationDecision, GeneratedReply, reply_json_schema  # noqa: E402
 from dafeiyu.domain.state import StateDomain  # noqa: E402
 from dafeiyu.domain.style import StyleDomain  # noqa: E402
 from dafeiyu.integrations.llm_client import LLMClient  # noqa: E402
+from dafeiyu.repositories.identity_repo import IdentityRepository  # noqa: E402
+from dafeiyu.repositories.sqlite import Database  # noqa: E402
 from dafeiyu.services.autonomous_service import (  # noqa: E402
     PARTICIPATION_JSON_SCHEMA,
     PROACTIVE_REACTIONS,
@@ -81,7 +85,6 @@ async def run_reply_case(
         {**card, "id": idx + 1, "created_at": now - 3 * 86400}
         for idx, card in enumerate(case.get("memories") or [])
     ]
-    recall = memory_domain.render_recall_block(cards, people, now=now) if cards else ""
     turns = case["turns"]
     history = []
     base_ts = now - len(turns) * 60
@@ -111,12 +114,38 @@ async def run_reply_case(
             )
     final_turn = turns[-1]
     final_sid = final_turn["speaker_id"]
+    t0 = time.monotonic()
+    decision = ConversationDecision({final_sid})
+    if config.settings.get("memory", {}).get("identity_resolve_enabled", True):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Database(Path(directory) / "eval.db")
+            db.init_db()
+            decision = await IdentityRepository(db).decide_conversation(
+                1,
+                llm,
+                [{"sender_open_id": final_sid, "text": final_turn["text"][:1000], "mentions": []}],
+                history,
+                {final_sid},
+                prompt=config.dialogue_decision_prompt,
+                timeout=config.settings["memory"]["identity_resolve_timeout_sec"],
+            )
+    decision_elapsed = round(time.monotonic() - t0, 2)
+    cards = [
+        card
+        for card in cards
+        if not card.get("subject_ids") or decision.subject_ids.intersection(card["subject_ids"])
+    ]
+    recall = memory_domain.render_recall_block(cards, people, now=now) if cards else ""
     style_text = style_domain.render_examples_block(final_turn["text"], scope="reply")
-    messages = context.base_messages(config.system_prompt + recall, history, people)
+    messages = context.base_messages(
+        config.system_prompt + recall + decision.notice, history, people
+    )
     messages.append({"role": "system", "content": config.json_output_prompt})
     time_notice = context.current_time_notice(now=now, chat_type="group")
     tail = "\n".join(
-        part for part in (time_notice, style_text, config.persona_reinforcement) if part
+        part
+        for part in (time_notice, style_text, config.persona_reinforcement, decision.guidance())
+        if part
     )
     messages.append({"role": "system", "content": tail, "_gemini_inline": True})
     messages.append(
@@ -130,7 +159,6 @@ async def run_reply_case(
             ),
         }
     )
-    t0 = time.monotonic()
     raw = await llm.chat_json(
         messages,
         max_tokens=config.reply_max_tokens,
@@ -144,9 +172,7 @@ async def run_reply_case(
     try:
         parsed = GeneratedReply.parse(raw)
         if parsed.mode not in case["expected"]["allowed_reply_modes"]:
-            checks.append(
-                f"mode={parsed.mode} not in {case['expected']['allowed_reply_modes']}"
-            )
+            checks.append(f"mode={parsed.mode} not in {case['expected']['allowed_reply_modes']}")
         if _MARKDOWN_RE.search(parsed.text):
             checks.append("contains_markdown")
         if _PERSON_ID_RE.search(parsed.text):
@@ -154,17 +180,56 @@ async def run_reply_case(
     except Exception as exc:
         contract_ok = False
         checks.append(f"contract_error:{type(exc).__name__}:{exc}")
+    meme_result = None
+    user_text = final_turn["text"]
+    if (
+        parsed
+        and parsed.mode in {"normal", "reaction"}
+        and not config.meme_catalog.opted_out(user_text)
+    ):
+        started = time.monotonic()
+        try:
+            selection_raw = await asyncio.wait_for(
+                llm.chat_json(
+                    config.meme_catalog.selection_messages(user_text, parsed.text),
+                    max_tokens=256,
+                    temperature=0,
+                    decision=True,
+                    response_schema=MEME_SELECTION_SCHEMA,
+                ),
+                timeout=config.meme_review_timeout_sec,
+            )
+            tag, evidence, reason = config.meme_catalog.parse_selection(
+                selection_raw, user_text, parsed.text
+            )
+            meme_result = {
+                "tag": tag if not reason else "",
+                "evidence": evidence,
+                "reason": reason or "matched",
+                "raw": selection_raw,
+            }
+        except Exception as exc:
+            meme_result = {"tag": "", "reason": type(exc).__name__}
+        meme_result["elapsed_sec"] = round(time.monotonic() - started, 2)
     return {
         "case_id": case["id"],
         "category": case["category"],
         "title": case["title"],
         "stage": "reply",
         "elapsed_sec": elapsed,
+        "decision_elapsed_sec": decision_elapsed,
+        "decision": {
+            "subject_ids": sorted(decision.subject_ids),
+            "intent": decision.intent,
+            "reply_mode": decision.reply_mode,
+            "memory_query": decision.memory_query,
+            "notice": decision.notice,
+        },
+        "meme_selection": meme_result,
         "contract_ok": contract_ok,
         "warnings": checks,
         "reply_mode": parsed.mode if parsed else "",
         "reply": parsed.text if parsed else "",
-        "meme_tag": parsed.meme_tag if parsed else "",
         "raw": raw,
     }
 
@@ -181,11 +246,12 @@ async def run_proactive_case(
     participants = case["participants"]
     people: dict[str, str] = {}
     lines = []
-    for turn in case["turns"]:
+    for idx, turn in enumerate(case["turns"]):
         if turn["role"] == "user":
             sid = turn["speaker_id"]
             lines.append(
-                context.wrap_user(
+                ("[新消息] " if idx == len(case["turns"]) - 1 else "[较早消息] ")
+                + context.wrap_user(
                     turn["text"],
                     participants[sid],
                     is_observer=True,
@@ -194,7 +260,7 @@ async def run_proactive_case(
                 )
             )
         else:
-            lines.append(f"{config.character_name}: {turn['text']}")
+            lines.append(f"[较早消息] {config.character_name}: {turn['text']}")
     clock = state_domain.format_local_clock(now)
     user_payload = (
         f"当前时间：{clock}\n"
@@ -209,7 +275,7 @@ async def run_proactive_case(
             {"role": "system", "content": config.proactive_eval_prompt},
             {"role": "user", "content": user_payload},
         ],
-        max_tokens=250,
+        max_tokens=350,
         decision=True,
         temperature=0.3,
         response_schema=PARTICIPATION_JSON_SCHEMA,
@@ -247,6 +313,8 @@ async def run_proactive_case(
         "reason": data.get("reason", ""),
         "topic": data.get("topic", ""),
         "reaction": data.get("reaction", ""),
+        "continuation": data.get("continuation", False),
+        "proactive_answered": data.get("proactive_answered", False),
         "raw": raw,
     }
 
@@ -373,7 +441,7 @@ async def run_extra_scenarios(
         ],
         people,
     )
-    msgs.append({"role": "system", "content": config.json_output_prompt_no_meme})
+    msgs.append({"role": "system", "content": config.autonomous_json_output_prompt})
     dream_prompt = (
         config.scheduled_event_prompt.format(
             event_name=dream_event["name"],
@@ -388,7 +456,11 @@ async def run_extra_scenarios(
         {
             "role": "system",
             "content": "\n".join(
-                (context.current_time_notice(now=morning), config.persona_reinforcement, dream_prompt)
+                (
+                    context.current_time_notice(now=morning),
+                    config.persona_reinforcement,
+                    dream_prompt,
+                )
             ),
             "_gemini_inline": True,
         }
@@ -442,7 +514,10 @@ async def run_extra_scenarios(
         "known_profiles": [],
         "events": [{k: v for k, v in e.items() if k != "source_message_id"} for e in events],
         "assistant_context": [
-            {"ts": evening - 7150, "content": "太好啦！熬了一周终于抓到它了，晚上烤肉替我多吃两片！"}
+            {
+                "ts": evening - 7150,
+                "content": "太好啦！熬了一周终于抓到它了，晚上烤肉替我多吃两片！",
+            }
         ],
         "diary_date": "2026-12-01",
         "diary_enabled": True,
@@ -500,9 +575,7 @@ async def run_replay(args: argparse.Namespace) -> dict:
                     return await run_reply_case(
                         case, config, llm, context, memory_domain, style_domain, now=now
                     )
-                return await run_proactive_case(
-                    case, config, llm, context, state_domain, now=now
-                )
+                return await run_proactive_case(case, config, llm, context, state_domain, now=now)
 
         case_results = await asyncio.gather(*(run_one(c) for c in cases))
         extras = (

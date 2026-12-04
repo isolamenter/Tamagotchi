@@ -56,8 +56,9 @@ class AppConfig:
     compress_user_message_template: str
     recall_header: str
     recall_card_template: str
+    dialogue_decision_prompt: str
     json_output_prompt: str
-    json_output_prompt_no_meme: str
+    autonomous_json_output_prompt: str
     web_search_prompt: str
     proactive_eval_prompt: str
     proactive_prompt: str
@@ -214,10 +215,9 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         compress_user_message_template=prompts["compress"]["user_message_template"],
         recall_header=prompts["recall"]["header"],
         recall_card_template=prompts["recall"]["card_template"],
-        json_output_prompt=prompts["json_output"]["prompt"] + "\n" + meme_catalog.render_prompt(),
-        json_output_prompt_no_meme=prompts["json_output"].get(
-            "prompt_no_meme", prompts["json_output"]["prompt"]
-        ),
+        dialogue_decision_prompt=prompts["dialogue_decision"]["prompt"],
+        json_output_prompt=prompts["json_output"]["prompt"],
+        autonomous_json_output_prompt=prompts["json_output"]["autonomous_prompt"],
         web_search_prompt=prompts["web_search"]["prompt"],
         proactive_eval_prompt=prompts.get("proactive_eval", {}).get("prompt", ""),
         proactive_prompt=prompts["proactive"]["prompt"],

@@ -11,13 +11,10 @@ def reply_json_schema(*, include_image_prompt: bool = False) -> dict:
     properties: dict = {
         "reply_mode": {"type": "string", "enum": sorted(REPLY_MODES)},
         "reply": {"type": "string"},
-        "meme_tag": {"type": "string"},
-        "meme_evidence": {"type": "string"},
     }
-    required = ["reply_mode", "reply", "meme_tag", "meme_evidence"]
+    required = ["reply_mode", "reply"]
     if include_image_prompt:
         properties["image_prompt"] = {"type": "string"}
-        required = ["reply_mode", "reply"]
     return {
         "type": "object",
         "properties": properties,
@@ -30,10 +27,9 @@ class GeneratedReply:
     text: str
     mode: str
     speaker_name: str = ""
-    meme_tag: str = ""
     image_prompt: str = ""
     example_ids: frozenset[str] = frozenset()
-    meme_evidence: str = ""
+    proactive_answered: bool = False
 
     @classmethod
     def wrap_plain_text(cls, text: str) -> str:
@@ -42,8 +38,6 @@ class GeneratedReply:
             {
                 "reply_mode": "normal",
                 "reply": text.strip(),
-                "meme_tag": "",
-                "meme_evidence": "",
             },
             ensure_ascii=False,
         )
@@ -56,13 +50,38 @@ class GeneratedReply:
         text, mode = data.get("reply"), data.get("reply_mode")
         if not isinstance(text, str) or not text.strip() or mode not in REPLY_MODES:
             raise ValueError("Invalid reply contract")
-        tag = data.get("meme_tag", "")
-        evidence = data.get("meme_evidence", "")
         return cls(
             text.strip(),
             mode,
             str(data.get("speaker_name") or "").strip(),
-            tag.strip() if isinstance(tag, str) else "",
             str(data.get("image_prompt") or "").strip(),
-            meme_evidence=evidence.strip() if isinstance(evidence, str) else "",
+        )
+
+
+INTENT_GUIDANCE = {
+    "casual": "自然闲聊",
+    "humor": "接梗、玩笑，但不强行搞笑",
+    "emotional_support": "先共情安慰，不主动给建议",
+    "knowledge": "准确解答知识问题",
+    "problem_solving": "分析问题并提供所需解决方案",
+    "memory_recall": "依据已检索的记忆回答，不凭空补全",
+    "boundary": "尊重对方明确表达的边界",
+}
+
+
+@dataclass(frozen=True)
+class ConversationDecision:
+    subject_ids: set[str]
+    notice: str = ""
+    intent: str = ""
+    reply_mode: str = ""
+    memory_query: str = ""
+    proactive_answered: bool = False
+
+    def guidance(self) -> str:
+        if not self.intent:
+            return ""
+        return (
+            f"\n【对话决策建议：{INTENT_GUIDANCE[self.intent]}；"
+            + f"建议回复模式 {self.reply_mode}。以用户真实要求为准，风格例句不合本轮意图时忽略，勿展示内部决策。】"
         )

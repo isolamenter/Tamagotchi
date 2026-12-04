@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 import uuid
 
 from dafeiyu.config import AppConfig
+from dafeiyu.domain.meme import MEME_SELECTION_SCHEMA
 from dafeiyu.integrations.feishu_client import FeishuClient
 from dafeiyu.integrations.llm_client import LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
@@ -53,55 +53,24 @@ class DeliveryService:
             log.warning("meme delivery failed: %s", type(exc).__name__)
             return False
 
-    async def _review_meme(self, tag: str, evidence: str, user: str, reply: str) -> str:
+    async def _select_meme(self, user: str, reply: str) -> tuple[str, str, str]:
         try:
             raw = await asyncio.wait_for(
                 self.llm.chat_json(
-                    self.config.meme_catalog.review_messages(tag, evidence, user, reply),
-                    max_tokens=128,
+                    self.config.meme_catalog.selection_messages(user, reply),
+                    max_tokens=256,
                     decision=True,
                     temperature=0,
-                    response_schema={
-                        "type": "object",
-                        "properties": {
-                            "allow": {"type": "boolean"},
-                            "reason": {
-                                "type": "string",
-                                "enum": [
-                                    "matched",
-                                    "context_mismatch",
-                                    "target_mismatch",
-                                    "tone_mismatch",
-                                    "reply_mismatch",
-                                    "ambiguous",
-                                ],
-                            },
-                        },
-                        "required": ["allow", "reason"],
-                    },
+                    response_schema=MEME_SELECTION_SCHEMA,
                 ),
                 timeout=self.config.meme_review_timeout_sec,
             )
-            result = json.loads(raw)
-            if not isinstance(result, dict):
-                return "invalid_review"
-            if result.get("allow") is True and result.get("reason") == "matched":
-                return ""
-            reason = result.get("reason")
-            if result.get("allow") is False and reason in {
-                "context_mismatch",
-                "target_mismatch",
-                "tone_mismatch",
-                "reply_mismatch",
-                "ambiguous",
-            }:
-                return reason
-            return "invalid_review"
+            return self.config.meme_catalog.parse_selection(raw, user, reply)
         except TimeoutError:
-            return "review_timeout"
+            return "", "", "selection_timeout"
         except Exception as exc:
-            log.warning("meme review failed: %s", type(exc).__name__)
-            return "review_failed"
+            log.warning("meme selection failed: %s", type(exc).__name__)
+            return "", "", "selection_failed"
 
     async def _maybe_send_meme(
         self,
@@ -111,18 +80,13 @@ class DeliveryService:
         text: str,
         source: str,
         mode: str,
-        tag: str,
-        evidence: str,
         user_text: str,
     ) -> None:
-        if source != "direct":
-            reason = "source"
-        elif mode not in {"reaction", "normal"}:
-            reason = "mode"
-        else:
-            reason = self.config.meme_catalog.rejection_reason(tag, evidence, user_text, text)
-        if not reason:
-            reason = await self._review_meme(tag, evidence, user_text, text)
+        if source != "direct" or mode not in {"reaction", "normal"}:
+            return
+        if not user_text.strip() or self.config.meme_catalog.opted_out(user_text):
+            return
+        tag, _evidence, reason = await self._select_meme(user_text, text)
         if not reason:
             if await self._send_meme(chat_id, tag):
                 await self.messages.set_meme_tag(message_id, tag)
@@ -131,7 +95,7 @@ class DeliveryService:
         log.info(
             "meme decision conversation=%d tag=%s result=%s",
             conversation_id,
-            tag if tag in self.config.meme_catalog.scenes else "invalid",
+            tag if tag in self.config.meme_catalog.scenes else "none",
             reason or "sent",
         )
 
@@ -144,9 +108,8 @@ class DeliveryService:
         reply_to: str = "",
         source: str = "direct",
         mode: str = "",
-        meme_tag: str = "",
-        meme_evidence: str = "",
         meme_user_text: str = "",
+        proactive_answered: bool = False,
         example_ids: frozenset[str] = frozenset(),
         image_key: str = "",
         as_card: bool = False,
@@ -199,11 +162,11 @@ class DeliveryService:
                 "last_update_ts": time.time(),
                 "last_reply_ts": time.time(),
                 "last_proactive_answered": True
-                if source == "direct"
+                if source == "direct" and proactive_answered
                 else s["last_proactive_answered"],
             },
         )
-        if meme_tag:
+        if meme_user_text:
             await self._maybe_send_meme(
                 conversation_id,
                 chat_id,
@@ -211,8 +174,6 @@ class DeliveryService:
                 text,
                 source,
                 mode,
-                meme_tag,
-                meme_evidence,
                 meme_user_text,
             )
         return message_id
