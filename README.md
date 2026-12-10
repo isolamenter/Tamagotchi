@@ -6,7 +6,7 @@
 
 ## 技术栈与环境
 
-- Python 3.11+（使用标准库 `tomllib`）、FastAPI / Uvicorn、SQLite。
+- Python 3.11–3.14（使用标准库 `tomllib`）、FastAPI / Uvicorn、SQLite。
 - 飞书 HTTP 事件回调；模型支持 OpenAI-compatible API 或 Gemini 原生 SDK。
 - 管理界面是原生 HTML/CSS/JavaScript，无 Node 构建步骤。
 - 真实运行需要飞书应用凭据、聊天与 embedding 模型；生成梦境配图时还需要图像模型。离线测试不需要真实凭据。
@@ -16,18 +16,16 @@
 在仓库根目录执行（以下为 macOS/Linux shell）：
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements-dev.txt
-cp .env.example .env
+uv sync --frozen --python 3.11
+[ -e .env ] || cp -n .env.example .env
 ```
 
-按 [`.env.example`](.env.example) 填写 `.env`：飞书的 App ID、Secret、Verification Token，选择 `LLM_PROVIDER` 并填写对应 API Key，以及 `CHAT_MODEL`、`DECISION_MODEL`、`EMBED_MODEL`。`DECISION_MODEL` 用于对话意图/人物/记忆检索决策、主动参与判断、梗图选择与审核及记忆压缩，与 `CHAT_MODEL` 共用 provider 和 API 连接；其余文本生成仍使用 `CHAT_MODEL`。`IMAGE_MODEL` 可空；独立的 `GM_TOKEN` 为空时管理 API 禁用。飞书启用加密回调时还须填写 `FEISHU_ENCRYPT_KEY`。生产仅需安装 `requirements.txt`。
+按 [`.env.example`](.env.example) 填写 `.env`：飞书的 App ID、Secret、Verification Token，选择 `LLM_PROVIDER` 并填写对应 API Key，以及 `CHAT_MODEL`、`DECISION_MODEL`、`EMBED_MODEL`。`DECISION_MODEL` 用于对话意图/人物/记忆检索决策、主动参与判断、梗图选择与审核及记忆压缩，与 `CHAT_MODEL` 共用 provider 和 API 连接；其余文本生成仍使用 `CHAT_MODEL`。`IMAGE_MODEL` 可空；独立的 `GM_TOKEN` 为空时管理 API 禁用。飞书启用加密回调时还须填写 `FEISHU_ENCRYPT_KEY`。生产仍可在 Python 3.11 虚拟环境中执行 `python -m pip install -r requirements.txt`，无需安装 uv。没有 uv 的开发环境可执行 `python -m pip install -r requirements-dev.txt`。
 
 `STATE_DB` 指向新文件或已完成迁移的 schema-3 数据库，父目录须存在。不要直接指向 schema 1/2 旧库；运行时不会自动升级。
 
 ```sh
-python -m uvicorn dafeiyu.app:create_app --factory --env-file .env --host 127.0.0.1 --port 8000
+uv run --frozen python -m uvicorn dafeiyu.app:create_app --factory --env-file .env --host 127.0.0.1 --port 8000
 ```
 
 - 健康检查：`http://127.0.0.1:8000/healthz`（仅进程存活，不代表模型/飞书可用）。
@@ -39,39 +37,50 @@ python -m uvicorn dafeiyu.app:create_app --factory --env-file .env --host 127.0.
 ## 开发与验证
 
 ```sh
-python -m unittest discover -s tests -v
-ruff check .
+uv run --frozen python -m unittest discover -s tests -v
+uv run --frozen python -m pytest tests -q
+uv run --frozen ruff check .
 git diff --check
 ```
 
 测试使用临时数据库与 fake 集成。需要预览管理 UI 时，在一个终端启动无外部调用的合成数据服务：
 
 ```sh
-python -m uvicorn tests.preview_server:create_preview --factory --host 127.0.0.1 --port 8765
+uv run --frozen python -m uvicorn tests.preview_server:create_preview --factory --host 127.0.0.1 --port 8765
 ```
 
 打开 `http://127.0.0.1:8765/web`，演示口令为 `admin-fixture`。可在另一个终端执行浏览器冒烟：
 
 ```sh
-python -m playwright install chromium
-python -m tests.browser_smoke
+uv run --frozen python -m playwright install chromium
+uv run --frozen python -m tests.browser_smoke
 ```
 
 截图仍由现有测试写入本地 `.docs/preview/`（不入 Git）；这不是项目文档入口。也可通过 `DAFEIYU_BROWSER_EXECUTABLE` 指定已有 Chromium 可执行文件。浏览器测试不等于真实飞书或模型验收。
+
+### 更新依赖
+
+修改 `pyproject.toml` 中的依赖声明后，刷新 `uv.lock`，并重新导出供 pip 使用的锁定依赖。运行时导出不包含开发工具；源码发布包仍使用 `requirements.txt`。
+
+```sh
+uv lock
+uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file requirements.txt
+uv export --locked --no-emit-project --format requirements-txt --output-file requirements-dev.txt
+```
 
 ## 构建与数据工具
 
 无编译步骤；源码发布工具打包运行文件、角色来源/素材记录和 SHA-256 manifest，不包含密钥、数据库、测试或本套开发文档：
 
 ```sh
-python -m dafeiyu.tools.release --output var/dafeiyu-release.tar.gz
+uv run --frozen python -m dafeiyu.tools.release --output var/dafeiyu-release.tar.gz
 ```
 
 输出文件必须不存在。打包不会部署或切换服务。旧库迁移与 embedding 重建是独立维护操作，先查看工具帮助与[数据决策](docs/decisions/0001-schema2-offline-migration.md)：
 
 ```sh
-python -m dafeiyu.tools.migrate --help
-python -m dafeiyu.tools.reembed --help
+uv run --frozen python -m dafeiyu.tools.migrate --help
+uv run --frozen python -m dafeiyu.tools.reembed --help
 ```
 
 重建向量会调用真实模型并修改目标库；不要把它当作普通测试。
