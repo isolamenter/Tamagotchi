@@ -158,23 +158,25 @@ class MemoryCompressionTests(unittest.IsolatedAsyncioTestCase):
         llm.config = replace(self.c.config, model_name="gpt-6-luna", decision_model="gpt-6-luna")
         create = AsyncMock(
             return_value=SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        finish_reason="stop", message=SimpleNamespace(content='{"cards": []}')
-                    )
-                ]
+                id="resp_compress",
+                status="completed",
+                output_text='{"cards": []}',
+                output=[],
+                usage=None,
             )
         )
-        llm.client = SimpleNamespace(
-            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
-        )
+        llm.client = SimpleNamespace(responses=SimpleNamespace(create=create))
         self.service.llm = llm
         await self.service.compress_conversation_memory(self.cid)
         decision_request = create.await_args.kwargs
         self.assertEqual((await self.state())[:2], (self.ids[2], 0))
         self.assertEqual(len(await self.c.message_repo.recent_messages(self.cid, 20)), 5)
+        replay_messages = [
+            {"role": "system", "content": decision_request["instructions"]},
+            *decision_request["input"],
+        ]
         await llm.chat_json(
-            decision_request["messages"],
+            replay_messages,
             max_tokens=self.service.config.compress_max_tokens,
             temperature=0.4,
             response_schema=MEMORY_COMPRESS_JSON_SCHEMA,

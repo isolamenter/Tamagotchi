@@ -216,6 +216,14 @@ class IdentityRepository:
                 inserted = []
                 for card in cards:
                     supersedes = card.get("supersedes", [])
+                    ttl_days = int(card.get("ttl_days") or 0)
+                    evidence_ts = max(e["ts"] for e in card["evidence"])
+                    if ttl_days > 0:
+                        card_expiry = evidence_ts + ttl_days * 86400
+                    elif card.get("profile_category") == "current_event":
+                        card_expiry = evidence_ts + 30 * 86400
+                    else:
+                        card_expiry = None
                     if card.get("profile_key"):
                         active = conn.execute(
                             "SELECT id,what,confidence,profile_category,expires_at,evidence,reporter_ids,source_until_id FROM memories WHERE conversation_id=? AND subject_ids=? AND profile_key=? AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at>?)",
@@ -232,30 +240,29 @@ class IdentityRepository:
                         )
                         if identical is not None and not supersedes:
                             if (
-                                identical["profile_category"] == "current_event"
-                                and card.get("profile_category") == "current_event"
+                                card_expiry is not None
+                                and identical["expires_at"] is not None
+                                and card_expiry > identical["expires_at"]
                             ):
-                                expiry = max(e["ts"] for e in card["evidence"]) + 30 * 86400
-                                if expiry > identical["expires_at"]:
-                                    refs = json.loads(identical["evidence"])
-                                    refs.extend(e for e in card["evidence"] if e not in refs)
-                                    reporters = sorted(
-                                        set(json.loads(identical["reporter_ids"]))
-                                        | set(card["reporter_ids"])
-                                    )
-                                    conn.execute(
-                                        "UPDATE memories SET expires_at=?,evidence=?,reporter_ids=?,source_until_id=? WHERE id=?",
-                                        (
-                                            expiry,
-                                            json.dumps(refs, ensure_ascii=False),
-                                            json.dumps(reporters),
-                                            max(
-                                                identical["source_until_id"],
-                                                max(e["message_id"] for e in card["evidence"]),
-                                            ),
-                                            identical["id"],
+                                refs = json.loads(identical["evidence"])
+                                refs.extend(e for e in card["evidence"] if e not in refs)
+                                reporters = sorted(
+                                    set(json.loads(identical["reporter_ids"]))
+                                    | set(card["reporter_ids"])
+                                )
+                                conn.execute(
+                                    "UPDATE memories SET expires_at=?,evidence=?,reporter_ids=?,source_until_id=? WHERE id=?",
+                                    (
+                                        card_expiry,
+                                        json.dumps(refs, ensure_ascii=False),
+                                        json.dumps(reporters),
+                                        max(
+                                            identical["source_until_id"],
+                                            max(e["message_id"] for e in card["evidence"]),
                                         ),
-                                    )
+                                        identical["id"],
+                                    ),
+                                )
                             continue  # Same claim retains its ID and embedding.
                         if any(r["id"] not in supersedes for r in active) and not supersedes:
                             # A hidden/conflicting key is not permission to overwrite. Keep a pending claim,
@@ -293,9 +300,7 @@ class IdentityRepository:
                             card.get("profile_key", ""),
                             card.get("profile_category", ""),
                             card.get("confidence", "uncertain"),
-                            max(e["ts"] for e in card["evidence"]) + 30 * 86400
-                            if card.get("profile_category") == "current_event"
-                            else None,
+                            card_expiry,
                         ),
                     )
                     for old_id in supersedes:
@@ -414,6 +419,7 @@ class IdentityRepository:
                     max_tokens=450,
                     decision=True,
                     temperature=0.0,
+                    prompt_cache_key=f"dafeiyu:decision:{cid}",
                     response_schema={
                         "type": "object",
                         "properties": {
@@ -421,6 +427,7 @@ class IdentityRepository:
                             "ambiguous": {"type": "boolean"},
                             "intent": {"type": "string", "enum": sorted(INTENT_GUIDANCE)},
                             "reply_mode": {"type": "string", "enum": sorted(REPLY_MODES)},
+                            "need_memory": {"type": "boolean"},
                             "memory_query": {"type": "string"},
                             "proactive_answered": {"type": "boolean"},
                         },
@@ -429,6 +436,7 @@ class IdentityRepository:
                             "ambiguous",
                             "intent",
                             "reply_mode",
+                            "need_memory",
                             "memory_query",
                             "proactive_answered",
                         ],
@@ -442,6 +450,7 @@ class IdentityRepository:
                 "ambiguous",
                 "intent",
                 "reply_mode",
+                "need_memory",
                 "memory_query",
                 "proactive_answered",
             }:
@@ -449,6 +458,7 @@ class IdentityRepository:
             ids = data["subject_ids"]
             if (
                 type(data["ambiguous"]) is not bool
+                or type(data["need_memory"]) is not bool
                 or not isinstance(ids, list)
                 or len(ids) > 6
                 or any(not isinstance(oid, str) or oid not in candidates for oid in ids)
@@ -463,6 +473,7 @@ class IdentityRepository:
             ):
                 raise ValueError("invalid dialogue decision")
             ambiguity = data["ambiguous"]
+            need_memory = False if ambiguity else data["need_memory"]
             return ConversationDecision(
                 set() if ambiguity else set(ids),
                 "\n【人物指代尚不明确：不要套用其他人的个人信息，应自然询问说的是哪位。】"
@@ -470,8 +481,9 @@ class IdentityRepository:
                 else "",
                 data["intent"],
                 data["reply_mode"],
-                "" if ambiguity else data["memory_query"].strip(),
+                "" if not need_memory else data["memory_query"].strip(),
                 bool(pending_topic and data["proactive_answered"]),
+                need_memory=need_memory,
             )
         except Exception as exc:
             log.info(

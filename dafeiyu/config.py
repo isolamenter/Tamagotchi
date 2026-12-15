@@ -25,8 +25,6 @@ class AppConfig:
     embed_model: str
     image_model: str
     llm_provider: str
-    gemini_base_url: str
-    gemini_api_key: str
     db_path: Path
     feishu_base: str
 
@@ -82,6 +80,11 @@ class AppConfig:
     scheduled_max_tokens: int
     compress_max_tokens: int
     reply_timeout_sec: float
+    web_search_enabled: bool
+    web_search_context_size: str
+    reply_reasoning_effort: str
+    decision_reasoning_effort: str
+    prompt_cache_retention: str
 
     tick_interval_sec: int
     proactive_cooldown_sec: int
@@ -114,12 +117,8 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     gm_token = env.get("GM_TOKEN", "")
 
     llm_provider = (env.get("LLM_PROVIDER", "openai") or "openai").strip().lower()
-    if llm_provider not in {"openai", "gemini"}:
-        raise ValueError("LLM_PROVIDER must be 'openai' or 'gemini'")
-    gemini_base_url = env.get("GEMINI_BASE_URL", "")
-    gemini_api_key = (
-        env["GEMINI_API_KEY"] if llm_provider == "gemini" else env.get("GEMINI_API_KEY", "")
-    )
+    if llm_provider != "openai":
+        raise ValueError("Only 'openai' LLM_PROVIDER is supported")
 
     prompts = _load_toml(ROOT_DIR / "config" / "prompts.toml")
     persona = _load_toml(ROOT_DIR / "config" / "persona.toml")
@@ -157,19 +156,13 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         feishu_verification_token=feishu_verification_token,
         feishu_encrypt_key=feishu_encrypt_key,
         gm_token=gm_token,
-        openai_base_url=(
-            env["OPENAI_BASE_URL"] if llm_provider == "openai" else env.get("OPENAI_BASE_URL", "")
-        ),
-        openai_api_key=(
-            env["OPENAI_API_KEY"] if llm_provider == "openai" else env.get("OPENAI_API_KEY", "")
-        ),
+        openai_base_url=env["OPENAI_BASE_URL"],
+        openai_api_key=env["OPENAI_API_KEY"],
         model_name=env["CHAT_MODEL"],
         decision_model=env["DECISION_MODEL"],
         embed_model=env["EMBED_MODEL"],
         image_model=env.get("IMAGE_MODEL", ""),
         llm_provider=llm_provider,
-        gemini_base_url=gemini_base_url,
-        gemini_api_key=gemini_api_key,
         db_path=Path(env.get("STATE_DB", str(ROOT_DIR / "dafeiyu.db"))),
         feishu_base="https://open.feishu.cn/open-apis",
         prompts=prompts,
@@ -255,6 +248,11 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         scheduled_max_tokens=int(llm_config.get("scheduled_max_tokens", 1000)),
         compress_max_tokens=int(llm_config.get("compress_max_tokens", 2000)),
         reply_timeout_sec=float(llm_config.get("reply_timeout_sec", 60)),
+        web_search_enabled=bool(llm_config.get("web_search_enabled", True)),
+        web_search_context_size=str(llm_config.get("web_search_context_size", "low")).strip().lower(),
+        reply_reasoning_effort=str(llm_config.get("reply_reasoning_effort", "")).strip().lower(),
+        decision_reasoning_effort=str(llm_config.get("decision_reasoning_effort", "")).strip().lower(),
+        prompt_cache_retention=str(llm_config.get("prompt_cache_retention", "")).strip().lower(),
         tick_interval_sec=int(autonomous_config.get("tick_interval_sec", 600)),
         proactive_cooldown_sec=int(autonomous_config.get("cooldown_sec", 600)),
         unanswered_cooldown_sec=int(autonomous_config.get("unanswered_cooldown_sec", 1800)),
@@ -276,16 +274,12 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         "FEISHU_APP_ID": config.feishu_app_id,
         "FEISHU_APP_SECRET": config.feishu_app_secret,
         "FEISHU_VERIFICATION_TOKEN": config.feishu_verification_token,
+        "OPENAI_BASE_URL": config.openai_base_url,
+        "OPENAI_API_KEY": config.openai_api_key,
         "CHAT_MODEL": config.model_name,
         "DECISION_MODEL": config.decision_model,
         "EMBED_MODEL": config.embed_model,
     }
-    if config.llm_provider == "gemini":
-        required["GEMINI_API_KEY"] = config.gemini_api_key
-    else:
-        required.update(
-            OPENAI_BASE_URL=config.openai_base_url, OPENAI_API_KEY=config.openai_api_key
-        )
     missing = [key for key, value in required.items() if not value.strip()]
     if missing:
         raise ValueError("Missing configuration: " + ", ".join(missing))
@@ -306,6 +300,16 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         raise ValueError("Debounce cannot be negative")
     if not 0 < config.reply_timeout_sec <= 120:
         raise ValueError("llm.reply_timeout_sec must be in (0, 120]")
+    if config.web_search_context_size not in {"low", "medium", "high"}:
+        raise ValueError("llm.web_search_context_size must be low, medium, or high")
+    valid_efforts = {"", "none", "minimal", "low", "medium", "high", "xhigh"}
+    if (
+        config.reply_reasoning_effort not in valid_efforts
+        or config.decision_reasoning_effort not in valid_efforts
+    ):
+        raise ValueError("Invalid llm reasoning effort")
+    if config.prompt_cache_retention not in {"", "in_memory", "24h"}:
+        raise ValueError("llm.prompt_cache_retention must be '', 'in_memory', or '24h'")
     if not 0 < config.meme_review_timeout_sec <= 60:
         raise ValueError("meme.review_timeout_sec must be in (0, 60]")
     if not all(0 <= event["hour"] < 24 for event in config.scheduled_events):

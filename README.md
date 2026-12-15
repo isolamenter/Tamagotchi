@@ -7,7 +7,7 @@
 ## 技术栈与环境
 
 - Python 3.11–3.14（使用标准库 `tomllib`）、FastAPI / Uvicorn、SQLite。
-- 飞书 HTTP 事件回调；模型支持 OpenAI-compatible API 或 Gemini 原生 SDK。
+- 飞书 HTTP 事件回调；模型统一使用 OpenAI Responses / Embeddings / Images API。
 - 管理界面是原生 HTML/CSS/JavaScript，无 Node 构建步骤。
 - 真实运行需要飞书应用凭据、聊天与 embedding 模型；生成梦境配图时还需要图像模型。离线测试不需要真实凭据。
 
@@ -20,7 +20,7 @@ uv sync --frozen --python 3.11
 [ -e .env ] || cp -n .env.example .env
 ```
 
-按 [`.env.example`](.env.example) 填写 `.env`：飞书的 App ID、Secret、Verification Token，选择 `LLM_PROVIDER` 并填写对应 API Key，以及 `CHAT_MODEL`、`DECISION_MODEL`、`EMBED_MODEL`。`DECISION_MODEL` 用于对话意图/人物/记忆检索决策、主动参与判断、梗图选择与审核及记忆压缩，与 `CHAT_MODEL` 共用 provider 和 API 连接；其余文本生成仍使用 `CHAT_MODEL`。`IMAGE_MODEL` 可空；独立的 `GM_TOKEN` 为空时管理 API 禁用。飞书启用加密回调时还须填写 `FEISHU_ENCRYPT_KEY`。生产仍可在 Python 3.11 虚拟环境中执行 `python -m pip install -r requirements.txt`，无需安装 uv。没有 uv 的开发环境可执行 `python -m pip install -r requirements-dev.txt`。
+按 [`.env.example`](.env.example) 填写 `.env`：飞书的 App ID、Secret、Verification Token，以及 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`CHAT_MODEL`、`DECISION_MODEL`、`EMBED_MODEL`。`DECISION_MODEL` 用于对话意图/人物/记忆检索决策、主动参与判断、梗图选择与审核及记忆压缩，与 `CHAT_MODEL` 共用 API 连接；其余文本生成仍使用 `CHAT_MODEL`。`IMAGE_MODEL` 可空；独立的 `GM_TOKEN` 为空时管理 API 禁用。飞书启用加密回调时还须填写 `FEISHU_ENCRYPT_KEY`。生产仍可在 Python 3.11 虚拟环境中执行 `python -m pip install -r requirements.txt`，无需安装 uv。没有 uv 的开发环境可执行 `python -m pip install -r requirements-dev.txt`。
 
 `STATE_DB` 指向新文件或已完成迁移的 schema-3 数据库，父目录须存在。不要直接指向 schema 1/2 旧库；运行时不会自动升级。
 
@@ -109,7 +109,7 @@ schema 1/2 升级使用离线迁移写新文件，旧库和旧代码必须保留
 - [ARCHITECTURE.md](ARCHITECTURE.md)：模块职责、依赖与数据流。
 - [docs/AGENTS.md](docs/AGENTS.md)：跨 Agent 的规范入口。
 - [聊天行为](docs/specs/conversation.md)、[记忆行为](docs/specs/memory.md)：需要长期维护的功能约束。
-- [角色视觉规范](docs/specs/character.md)：鲸鳍耳、固定外观、角色参考图和 meme/梦境的验收规则。梦境模型需要支持参考图输入（Gemini 图文生成或 OpenAI-compatible `images.edit`）。
+- [角色视觉规范](docs/specs/character.md)：鲸鳍耳、固定外观、角色参考图和 meme/梦境的验收规则。梦境模型需要支持参考图输入（OpenAI-compatible `images.edit`）。
 - [架构决策](docs/decisions/)：仅记录已确认的决策；[任务计划](docs/plans/) 仅供未来复杂、多阶段任务使用。
 
 旧 README 引用的本地 `.docs/` 指南和部署记录未随仓库提供；本套文档不声称恢复了其中内容，也不删除本地文件。

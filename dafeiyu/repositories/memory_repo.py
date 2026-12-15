@@ -78,6 +78,22 @@ class MemoryRepository:
     async def store_embedding(self, memory_id: int, content: str, vec: list[float]) -> None:
         await asyncio.to_thread(self._store_embedding, memory_id, content, vec)
 
+    async def prune_inactive_embeddings(self, conversation_id: int) -> int:
+        """Delete derived embeddings for superseded or expired memories (keeps audit rows)."""
+
+        def write() -> int:
+            with self.db.connect() as conn:
+                cur = conn.execute(
+                    "DELETE FROM memory_embeddings WHERE memory_id IN ("
+                    "SELECT id FROM memories WHERE conversation_id=? AND ("
+                    "superseded_by IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= unixepoch())"
+                    "))",
+                    (conversation_id,),
+                )
+                return cur.rowcount
+
+        return await asyncio.to_thread(write)
+
     async def embedding_status(self) -> dict:
         def read():
             with self.db.connect() as conn:

@@ -5,7 +5,7 @@ import json
 import logging
 import time
 
-from dafeiyu.domain.consolidation import PROMPT, validate_result
+from dafeiyu.domain.consolidation import CONSOLIDATION_JSON_SCHEMA, PROMPT, validate_result
 from dafeiyu.domain.conversation import spoken_name
 from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS
 
@@ -84,7 +84,19 @@ class ConsolidationService:
                     cid, subjects, 64, profiles_only=True
                 )
                 profiles = [
-                    {k: p[k] for k in ("id", "subject_ids", "profile_key", "what", "confidence")}
+                    {
+                        k: p[k]
+                        for k in (
+                            "id",
+                            "subject_ids",
+                            "profile_key",
+                            "what",
+                            "confidence",
+                            "when",
+                            "created_at",
+                            "expires_at",
+                        )
+                    }
                     for p in profiles
                     if p["profile_key"]
                 ]
@@ -212,6 +224,8 @@ class ConsolidationService:
                         ],
                         max_tokens=options["max_output_tokens"],
                         temperature=0.35 if has_diary_eligible else 0.2,
+                        response_schema=CONSOLIDATION_JSON_SCHEMA,
+                        prompt_cache_key=f"dafeiyu:consolidate:{cid}",
                     ),
                     timeout=options["timeout_sec"],
                 )
@@ -219,6 +233,7 @@ class ConsolidationService:
                 inserted = await self.identities.commit(
                     cid, state, until, offset, aliases, cards, now, diary=diary
                 )
+                await self.memory.memory_repo.prune_inactive_embeddings(cid)
             except Exception as exc:
                 log.warning(
                     "daily consolidation failed conversation=%d error=%s reason=%r",

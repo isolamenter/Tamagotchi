@@ -55,7 +55,14 @@ def make_config(db_path: str = "unused-fixture.db"):
 
 
 def dialogue_decision(
-    subjects=(), *, ambiguous=False, intent="casual", mode="normal", query="", answered=False
+    subjects=(),
+    *,
+    ambiguous=False,
+    intent="casual",
+    mode="normal",
+    query="",
+    answered=False,
+    need_memory=True,
 ):
     return json.dumps(
         dict(
@@ -63,6 +70,7 @@ def dialogue_decision(
             ambiguous=ambiguous,
             intent=intent,
             reply_mode=mode,
+            need_memory=need_memory,
             memory_query=query,
             proactive_answered=answered,
         ),

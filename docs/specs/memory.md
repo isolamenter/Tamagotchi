@@ -10,7 +10,7 @@
 - 卡片保存和处理位置更新位于同一数据库事务；embedding 在卡片成功存储后单独生成，失败不撤销卡片。
 - 召回将同会话的相关卡片和近期卡片去重合并；query embedding 失败时仍可使用近期卡片。
 - 向量按 provider、model 与维度匹配；切换 embedding 模型后不可假设旧向量兼容。
-- `gemini-embedding-2` 的批量文本逐条包装为独立 Content，查询与文档分别使用检索任务前缀；从 `gemini-embedding-001` 切换时必须重建记忆向量，风格向量按新模型重新生成。
+- 每日整理使用严格 JSON Schema，向模型提供既有 profile 的时间戳与过期时间，支持 `supersedes` 覆盖旧事实与 `ttl_days`（0 表示无过期，`current_event` 默认 30 天）；提交后自动清理已过期或被取代卡片的衍生向量（保留 `memories` 审计记录）。
 
 ## 边界与保证
 

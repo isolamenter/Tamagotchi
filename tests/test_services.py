@@ -112,10 +112,10 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.c.feishu.calls[-1][0], "reply")
 
-    async def test_direct_reply_enables_search_only_for_gemini(self):
-        for provider in ("gemini", "openai"):
-            with self.subTest(provider=provider):
-                self.c.services.reply.config = replace(self.c.config, llm_provider=provider)
+    async def test_direct_reply_enables_search_according_to_config(self):
+        for enabled in (True, False):
+            with self.subTest(web_search_enabled=enabled):
+                self.c.services.reply.config = replace(self.c.config, web_search_enabled=enabled)
                 with patch.object(
                     self.c.llm, "chat_json", AsyncMock(wraps=self.c.llm.chat_json)
                 ) as chat:
@@ -124,13 +124,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                     generation = next(
                         call for call in chat.call_args_list if not call.kwargs.get("decision")
                     )
-                    self.assertEqual(generation.kwargs["web_search"], provider == "gemini")
-                    system = "\n".join(
-                        m["content"] for m in generation.args[0] if m["role"] == "system"
-                    )
-                    self.assertEqual(
-                        self.c.config.web_search_prompt in system, provider == "gemini"
-                    )
+                    self.assertEqual(generation.kwargs["web_search"], enabled)
+                    static_system = generation.args[0][0]["content"]
+                    self.assertEqual(self.c.config.web_search_prompt in static_system, enabled)
 
     async def test_concurrent_messages_are_not_duplicated_or_attributed_to_last_user(
         self,
@@ -176,34 +172,20 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
         self.assertEqual(rows[-1]["content"], self.c.config.fallback_replies["empty_llm"])
 
-    async def test_gemini_search_clean_prose_delivers_answer_while_block_falls_back(self):
+    async def test_openai_search_clean_prose_delivers_answer(self):
         llm = LLMClient.__new__(LLMClient)
-        llm.provider = "gemini"
-        llm.config = replace(
-            self.c.config,
-            llm_provider="gemini",
-            model_name="gemini-3.5-flash-lite",
-            gemini_api_key="fixture-secret",
+        llm.provider = "openai"
+        llm.config = replace(self.c.config, model_name="gpt-6-luna", web_search_enabled=True)
+        create = AsyncMock(
+            return_value=SimpleNamespace(
+                id="resp-search-prose",
+                status="completed",
+                output_text="如果是第一次去或者师傅下手重的话，确实可能会有点疼。",
+                output=[SimpleNamespace(type="web_search_call")],
+                usage=None,
+            )
         )
-        generate = AsyncMock(
-            side_effect=[
-                SimpleNamespace(
-                    text="如果是第一次去或者师傅下手重的话，确实可能会有点疼。",
-                    candidates=[SimpleNamespace(finish_reason="STOP")],
-                    usage_metadata=None,
-                    prompt_feedback=None,
-                    response_id="search-prose",
-                ),
-            ]
-        )
-        llm._types = SimpleNamespace(
-            GenerateContentConfig=SimpleNamespace,
-            Tool=SimpleNamespace,
-            GoogleSearch=SimpleNamespace,
-        )
-        llm._genai = SimpleNamespace(
-            aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate))
-        )
+        llm.client = SimpleNamespace(responses=SimpleNamespace(create=create))
         self.c.services.reply.config = llm.config
         self.c.services.reply.llm = llm
         self.c.services.memory.identities = None
@@ -212,18 +194,17 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             rows[-1]["content"], "如果是第一次去或者师傅下手重的话，确实可能会有点疼。"
         )
-        self.assertEqual(generate.await_count, 1)
+        self.assertEqual(create.await_count, 1)
 
-        generate.reset_mock()
-        generate.side_effect = [
-            SimpleNamespace(
-                text=None,
-                candidates=None,
-                usage_metadata=None,
-                prompt_feedback=SimpleNamespace(block_reason="PROHIBITED_CONTENT"),
-                response_id="blocked-1",
-            )
-        ]
+        create.reset_mock()
+        create.return_value = SimpleNamespace(
+            id="blocked-1",
+            status="incomplete",
+            incomplete_details=SimpleNamespace(reason="content_filter"),
+            output_text="",
+            output=[],
+            usage=None,
+        )
         with self.assertLogs("dafeiyu", level="WARNING") as captured:
             await self.c.services.reply.handle_message_event(
                 event("@_bot 敏感话题", message_id="m2")

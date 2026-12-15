@@ -97,12 +97,24 @@ class ReplyService:
                     self.config.settings.get("memory", {}).get("identity_resolve_timeout_sec", 8)
                 ),
             )
-        recall = await self.memory.build_recall_block(
-            conversation_id,
-            query=decision.memory_query or query,
-            subject_ids=decision.subject_ids,
-            people=people,
-        )
+        if decision.need_memory:
+            recall = await self.memory.build_recall_block(
+                conversation_id,
+                query=decision.memory_query or query,
+                subject_ids=decision.subject_ids,
+                people=people,
+            )
+        elif decision.subject_ids:
+            # Skip embedding & vector scan on trivial turns, keeping lightweight subject/identity context.
+            recall = await self.memory.build_recall_block(
+                conversation_id,
+                query="",
+                k_recent=0,
+                subject_ids=decision.subject_ids,
+                people=people,
+            )
+        else:
+            recall = ""
         return recall, decision
 
     async def _remember_chat_type(self, conversation_id: int, chat_type: str) -> None:
@@ -142,7 +154,7 @@ class ReplyService:
     async def generate(
         self, conversation_id: int, items: list[IncomingMessage], current_ids: set[int]
     ) -> GeneratedReply:
-        web_search = self.config.llm_provider == "gemini"
+        web_search = self.config.web_search_enabled
         people: dict[str, str] = {}
         chat_type = await self._chat_type(conversation_id, items)
         history, state = await self.conversations.load_conversation_context(conversation_id)
@@ -172,31 +184,28 @@ class ReplyService:
             recall_task.cancel()
             await asyncio.gather(recall_task, style_task, return_exceptions=True)
             raise
+        static_system = "\n".join(
+            part
+            for part in (
+                self.config.system_prompt,
+                self.config.json_output_prompt,
+                self.config.web_search_prompt if web_search else "",
+            )
+            if part
+        )
         messages = self.context.base_messages(
-            self.config.system_prompt + recall + decision.notice,
+            static_system,
             history,
             people,
             chat_type=chat_type,
-        )
-        json_prompt = self.config.json_output_prompt
-        messages.append(
-            {
-                "role": "system",
-                "content": "\n".join(
-                    part
-                    for part in (
-                        json_prompt,
-                        self.config.web_search_prompt if web_search else "",
-                    )
-                    if part
-                ),
-            }
         )
         last_ts = float(history[-1].get("ts") or 0.0) if history else 0.0
         time_notice = self.context.current_time_notice(chat_type=chat_type, last_message_ts=last_ts)
         tail_parts = [
             part
             for part in (
+                recall.strip(),
+                decision.notice.strip(),
                 time_notice,
                 style_text,
                 self.config.persona_reinforcement,
@@ -209,7 +218,6 @@ class ReplyService:
                 {
                     "role": "system",
                     "content": "\n".join(tail_parts),
-                    "_gemini_inline": True,
                 }
             )
         for item, quoted in zip(items, quoted_contexts, strict=True):
@@ -234,6 +242,7 @@ class ReplyService:
             web_search=web_search,
             response_schema=reply_json_schema(),
             search_prose_fallback=GeneratedReply.wrap_plain_text,
+            prompt_cache_key=f"dafeiyu:reply:{conversation_id}",
         )
         reply = replace(
             GeneratedReply.parse(content),

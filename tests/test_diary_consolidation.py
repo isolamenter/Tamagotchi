@@ -285,3 +285,65 @@ class DiaryConsolidationTests(unittest.IsolatedAsyncioTestCase):
             )
         state = await self.c.conversation_repo.load_conversation_state(self.cid)
         self.assertEqual(state["last_diary_date"], DATE)
+
+    async def test_consolidation_ttl_days_supersede_and_embedding_prune(self):
+        now = datetime.now(UTC).replace(hour=11, minute=0, second=0, microsecond=0).timestamp()
+        mid1 = await self.add("我最近喜欢喝乌龙茶", ts=now - 600)
+        first_cards = [
+            {
+                "kind": "reality",
+                "subject_ids": ["alice"],
+                "who": "小A",
+                "when": "今天",
+                "what": "喜欢喝乌龙茶",
+                "vibe": "日常",
+                "hooks": "乌龙茶 饮品",
+                "evidence": [{"message_id": mid1, "quote": "喜欢喝乌龙茶", "relation": "self"}],
+                "profile_key": "饮品偏好",
+                "profile_category": "preference",
+                "confidence": "confirmed",
+                "supersedes": [],
+                "ttl_days": 14,
+            }
+        ]
+        self.assertTrue(await self.consolidate(cards=first_cards, now=now))
+        opts = self.c.llm.call_options[-1]
+        self.assertIsNotNone(opts.get("response_schema"))
+        self.assertEqual(opts.get("prompt_cache_key"), f"dafeiyu:consolidate:{self.cid}")
+        cards = await self.c.memory_repo.list_cards(self.cid, 10)
+        self.assertEqual(len(cards), 1)
+        old_id = cards[0]["id"]
+        self.assertAlmostEqual(cards[0]["expires_at"], (now - 600) + 14 * 86400, delta=1)
+        await self.c.memory_repo.store_embedding(old_id, "喜欢喝乌龙茶", [1.0, 0.0, 0.0])
+
+        mid2 = await self.add("我现在改喝冰美式了", ts=now + 86400 - 300)
+        second_cards = [
+            {
+                "kind": "reality",
+                "subject_ids": ["alice"],
+                "who": "小A",
+                "when": "今天",
+                "what": "改喝冰美式",
+                "vibe": "日常",
+                "hooks": "冰美式 饮品",
+                "evidence": [{"message_id": mid2, "quote": "改喝冰美式", "relation": "self"}],
+                "profile_key": "饮品偏好",
+                "profile_category": "preference",
+                "confidence": "confirmed",
+                "supersedes": [old_id],
+                "ttl_days": 0,
+            }
+        ]
+        self.assertTrue(await self.consolidate(cards=second_cards, now=now + 86400))
+        second_req = json.loads(self.c.llm.calls[-1][-1]["content"])
+        self.assertIn("created_at", second_req["known_profiles"][0])
+        self.assertIn("expires_at", second_req["known_profiles"][0])
+        with self.c.db.connect() as conn:
+            old_row = conn.execute(
+                "SELECT superseded_by FROM memories WHERE id=?", (old_id,)
+            ).fetchone()
+            old_emb = conn.execute(
+                "SELECT memory_id FROM memory_embeddings WHERE memory_id=?", (old_id,)
+            ).fetchone()
+        self.assertIsNotNone(old_row["superseded_by"])
+        self.assertIsNone(old_emb)

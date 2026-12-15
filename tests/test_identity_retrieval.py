@@ -116,7 +116,8 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         routing = json.loads(self.c.llm.calls[0][-1]["content"])
         self.assertEqual(routing["current"][0]["mentions"], [])
         self.assertNotIn("PROFILE_FACT", json.dumps(routing))
-        prompt = self.c.llm.calls[1][0]["content"]
+        prompt = "\n".join(m["content"] for m in self.c.llm.calls[1] if m["role"] == "system")
+        self.assertNotIn("BOB_PROFILE_FACT", self.c.llm.calls[1][0]["content"])
         self.assertIn("BOB_PROFILE_FACT", prompt)
         self.assertNotIn("ALICE_PROFILE_FACT", prompt)
         self.assertNotIn("CAROL_PROFILE_FACT", prompt)
@@ -137,7 +138,10 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         routing = json.loads(self.c.llm.calls[0][-1]["content"])
         self.assertIn("bob", routing["candidate_ids"])
         self.assertEqual(routing["recent"][0]["mentions"], [{"open_id": "bob", "name": "小林"}])
-        self.assertIn("BOB_PRONOUN_FACT", self.c.llm.calls[1][0]["content"])
+        self.assertIn(
+            "BOB_PRONOUN_FACT",
+            "\n".join(m["content"] for m in self.c.llm.calls[1] if m["role"] == "system"),
+        )
 
     async def test_duplicate_alias_ambiguity_never_selects_arbitrary_profile(self):
         self.seed_alias("bob", "小林")
@@ -148,7 +152,7 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         self.c.llm.decision_responses.append(dialogue_decision(["bob"], ambiguous=True))
         self.c.llm.responses.append(REPLY)
         await self.c.services.reply.generate(self.cid, [self.incoming("小林平时喝什么？")], set())
-        prompt = self.c.llm.calls[1][0]["content"]
+        prompt = "\n".join(m["content"] for m in self.c.llm.calls[1] if m["role"] == "system")
         self.assertNotIn("ARBITRARY_FACT", prompt)
         self.assertIn("人物指代尚不明确", prompt)
         self.assertIn("自然询问说的是哪位", prompt)
@@ -181,7 +185,7 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
             f"【提及 小林({first_person})、小林({second_person})】", messages[-1]["content"]
         )
         self.assertIn(text, messages[-1]["content"])
-        prompt = messages[0]["content"]
+        prompt = "\n".join(m["content"] for m in messages if m["role"] == "system")
         for fact, person in (("茶", first_person), ("咖啡", second_person)):
             card = next(line for line in prompt.splitlines() if f"喜欢{fact}" in line)
             self.assertIn(f'"subject_ids":["{person}"]', card)
@@ -253,7 +257,7 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(cancelled.is_set())
         self.assertEqual(len(self.c.llm.calls), 2)
-        prompt = self.c.llm.calls[1][0]["content"]
+        prompt = "\n".join(m["content"] for m in self.c.llm.calls[1] if m["role"] == "system")
         self.assertIn("ALICE_TIMEOUT_FACT", prompt)
         self.assertIn("BOB_TIMEOUT_FACT", prompt)
         self.assertNotIn("CAROL_TIMEOUT_FACT", prompt)

@@ -7,7 +7,7 @@ REPLY_MODES = frozenset({"reaction", "normal", "substantive"})
 
 
 def reply_json_schema(*, include_image_prompt: bool = False) -> dict:
-    """Return the JSON Schema enforced on non-search Gemini reply calls."""
+    """Return the JSON Schema enforced on reply calls."""
     properties: dict = {
         "reply_mode": {"type": "string", "enum": sorted(REPLY_MODES)},
         "reply": {"type": "string"},
@@ -15,6 +15,7 @@ def reply_json_schema(*, include_image_prompt: bool = False) -> dict:
     required = ["reply_mode", "reply"]
     if include_image_prompt:
         properties["image_prompt"] = {"type": "string"}
+        required.append("image_prompt")
     return {
         "type": "object",
         "properties": properties,
@@ -77,6 +78,7 @@ class ConversationDecision:
     reply_mode: str = ""
     memory_query: str = ""
     proactive_answered: bool = False
+    need_memory: bool = True
 
     def guidance(self) -> str:
         if not self.intent:

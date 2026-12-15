@@ -13,7 +13,7 @@ from unittest.mock import patch
 from dafeiyu.domain.consolidation import validate_result
 from dafeiyu.domain.conversation import ConversationContext
 from dafeiyu.domain.memory import MemoryDomain
-from dafeiyu.integrations.llm_client import LLMClient, _to_gemini_contents
+from dafeiyu.integrations.llm_client import LLMClient, _to_responses_input
 from tests.helpers import container, event, make_config
 
 
@@ -34,36 +34,40 @@ class RoleplayImprovementTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("2.8 头身", config.persona_style_prompt)
         self.assertIn("2.8 头身", config.persona_visual_prompt)
 
-    def test_gemini_inline_keeps_tail_guidance_after_history(self):
+    def test_responses_input_keeps_static_prefix_and_tail_guidance_after_history(self):
         messages = [
             {"role": "system", "content": "static persona"},
             {"role": "user", "content": "old turn"},
             {"role": "assistant", "content": "old reply"},
-            {"role": "system", "content": "tail guidance", "_gemini_inline": True},
+            {"role": "system", "content": "tail guidance"},
             {"role": "user", "content": "current turn"},
         ]
-        system, contents = _to_gemini_contents(messages)
-        self.assertEqual(system, "static persona")
+        instructions, input_items = _to_responses_input(messages)
+        self.assertEqual(instructions, "static persona")
         self.assertEqual(
-            [c["parts"][0]["text"] for c in contents],
-            ["old turn", "old reply", "tail guidance", "current turn"],
+            input_items,
+            [
+                {"role": "user", "content": "old turn"},
+                {"role": "assistant", "content": "old reply"},
+                {"role": "developer", "content": "tail guidance"},
+                {"role": "user", "content": "current turn"},
+            ],
         )
 
-    async def test_openai_strips_internal_message_keys(self):
+    async def test_openai_responses_strips_internal_message_keys(self):
         seen = {}
 
-        class Completions:
+        class Responses:
             async def create(self, **kwargs):
                 seen.update(kwargs)
                 from types import SimpleNamespace
 
                 return SimpleNamespace(
-                    choices=[
-                        SimpleNamespace(
-                            finish_reason="stop",
-                            message=SimpleNamespace(content='{"ok": true}'),
-                        )
-                    ]
+                    id="resp_1",
+                    status="completed",
+                    output_text='{"ok": true}',
+                    output=[],
+                    usage=None,
                 )
 
         from types import SimpleNamespace
@@ -71,13 +75,13 @@ class RoleplayImprovementTests(unittest.IsolatedAsyncioTestCase):
         llm = LLMClient.__new__(LLMClient)
         llm.provider = "openai"
         llm.config = replace(make_config(), model_name="fixture-chat")
-        llm.client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+        llm.client = SimpleNamespace(responses=Responses())
         await llm.chat_json(
-            [{"role": "system", "content": "tail", "_gemini_inline": True}],
+            [{"role": "system", "content": "tail", "_internal": True}],
             max_tokens=64,
             temperature=0.5,
         )
-        self.assertEqual(seen["messages"], [{"role": "system", "content": "tail"}])
+        self.assertEqual(seen["input"], [{"role": "developer", "content": "tail"}])
 
     def test_stale_relative_memory_when_is_recomputed_from_timestamp(self):
         now = datetime(2026, 12, 1, 8, 0, tzinfo=UTC).timestamp()

@@ -433,23 +433,22 @@ class ConfigTests(unittest.TestCase):
                 }
             )
 
-    def test_gemini_only_config_does_not_require_openai_keys(self):
-        config = load_config(
-            {
-                "FEISHU_APP_ID": "app",
-                "FEISHU_APP_SECRET": "secret",
-                "CHAT_MODEL": "fixture-chat",
-                "DECISION_MODEL": "fixture-decision",
-                "EMBED_MODEL": "fixture-embedding",
-                "FEISHU_VERIFICATION_TOKEN": "verify-token",
-                "LLM_PROVIDER": "gemini",
-                "GEMINI_API_KEY": "gemini-key",
-                "STATE_DB": "state.db",
-            }
-        )
-        self.assertEqual(config.llm_provider, "gemini")
-        self.assertEqual(config.openai_api_key, "")
-        self.assertEqual(config.decision_model, "fixture-decision")
+    def test_non_openai_provider_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "openai"):
+            load_config(
+                {
+                    "FEISHU_APP_ID": "app",
+                    "FEISHU_APP_SECRET": "secret",
+                    "CHAT_MODEL": "fixture-chat",
+                    "DECISION_MODEL": "fixture-decision",
+                    "EMBED_MODEL": "fixture-embedding",
+                    "FEISHU_VERIFICATION_TOKEN": "verify-token",
+                    "LLM_PROVIDER": "gemini",
+                    "OPENAI_BASE_URL": "https://example.invalid/v1",
+                    "OPENAI_API_KEY": "key",
+                    "STATE_DB": "state.db",
+                }
+            )
 
     def test_decision_model_is_required(self):
         env = {

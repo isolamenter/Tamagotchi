@@ -112,21 +112,22 @@ class AutonomousService:
             history=history,
             exclude_ids=self.runtime.recent_style_ids(conversation_id),
         )
-        base_system = self.config.system_prompt + recall
+        static_parts = [self.config.system_prompt]
         if include_visual_spec:
-            base_system += "\n\n" + self.config.persona_visual_prompt
-        messages = self.context.base_messages(base_system, history, people, chat_type=chat_type)
-        messages.append(
-            {
-                "role": "system",
-                "content": self.config.autonomous_json_output_prompt,
-            }
+            static_parts.append(self.config.persona_visual_prompt)
+        static_parts.append(self.config.autonomous_json_output_prompt)
+        messages = self.context.base_messages(
+            "\n\n".join(part for part in static_parts if part),
+            history,
+            people,
+            chat_type=chat_type,
         )
         last_ts = float(history[-1].get("ts") or 0.0) if history else 0.0
         time_notice = self.context.current_time_notice(chat_type=chat_type, last_message_ts=last_ts)
         tail_parts = [
             part
             for part in (
+                recall.strip(),
                 time_notice,
                 examples,
                 self.config.persona_reinforcement,
@@ -138,7 +139,6 @@ class AutonomousService:
             {
                 "role": "system",
                 "content": "\n".join(tail_parts),
-                "_gemini_inline": True,
             }
         )
         messages.append({"role": "user", "content": "[系统触发] 按本次情境自然发言"})
@@ -150,6 +150,7 @@ class AutonomousService:
                     self.config.autonomous_temperature if temperature is None else temperature
                 ),
                 response_schema=reply_json_schema(include_image_prompt=include_visual_spec),
+                prompt_cache_key=f"dafeiyu:auto:{conversation_id}",
             )
         )
         return reply, frozenset(ids)

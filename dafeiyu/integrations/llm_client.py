@@ -13,50 +13,14 @@ from dafeiyu.config import ROOT_DIR, AppConfig
 log = logging.getLogger("dafeiyu")
 NON_JSON_PREVIEW_CHARS = 200
 _JSON_REPLY_MARKERS = ('"reply_mode"', '"reply"', '"meme_tag"', '"meme_evidence"')
-_BLOCKED_FINISH_REASONS = frozenset(
-    {"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "IMAGE_SAFETY"}
-)
 
 
 class ContentBlockedError(RuntimeError):
-    """Raised when Gemini blocks generation via prompt_feedback or finish_reason."""
+    """Raised when the model refuses or blocks generation via content filter."""
 
     def __init__(self, block_reason: str):
         super().__init__(block_reason)
         self.block_reason = block_reason
-
-
-def _summarize_gemini_candidates(candidates: list) -> tuple[list[str], int, int, list[str]]:
-    """提取 Gemini 候选响应的结构元数据（part 类型、搜索 grounding 计数、finish_message）。"""
-    part_kinds: list[str] = []
-    search_queries = 0
-    grounding_chunks = 0
-    finish_messages: list[str] = []
-    for candidate in candidates:
-        finish_message = getattr(candidate, "finish_message", None)
-        if finish_message:
-            finish_messages.append(str(finish_message)[:NON_JSON_PREVIEW_CHARS])
-        grounding = getattr(candidate, "grounding_metadata", None)
-        if grounding:
-            search_queries += len(getattr(grounding, "web_search_queries", None) or ())
-            grounding_chunks += len(getattr(grounding, "grounding_chunks", None) or ())
-        content = getattr(candidate, "content", None)
-        for part in getattr(content, "parts", None) or ():
-            if getattr(part, "thought", False):
-                part_kinds.append("thought")
-            elif getattr(part, "function_call", None) is not None:
-                part_kinds.append("function_call")
-            elif getattr(part, "tool_call", None) is not None:
-                part_kinds.append("tool_call")
-            elif getattr(part, "executable_code", None) is not None:
-                part_kinds.append("executable_code")
-            elif getattr(part, "inline_data", None) is not None:
-                part_kinds.append("inline_data")
-            elif getattr(part, "text", None) is not None:
-                part_kinds.append("text")
-            else:
-                part_kinds.append("other")
-    return part_kinds, search_queries, grounding_chunks, finish_messages
 
 
 def _extract_json_text(text: str) -> tuple[str, str]:
@@ -103,101 +67,112 @@ def _is_json_object(text: str) -> bool:
         return False
 
 
-def _is_clean_prose(raw_text: str, finish_reasons: list, block_reason: object) -> bool:
+def _is_clean_prose(raw_text: str, *, status: str | None) -> bool:
     """Return True only when raw_text is complete natural-language prose without JSON fragments."""
     stripped = (raw_text or "").strip()
-    if (
-        not stripped
-        or block_reason
-        or not finish_reasons
-        or any(reason != "STOP" for reason in finish_reasons)
-    ):
+    if not stripped or (status and status != "completed"):
         return False
     if stripped.startswith(("{", "[", "```")):
         return False
     return not any(marker in stripped for marker in _JSON_REPLY_MARKERS)
 
 
-def _strip_system_snippet(messages: list[dict], snippet: str) -> list[dict]:
-    if not snippet:
-        return messages
-    cleaned = []
-    for msg in messages:
-        content = msg.get("content") or ""
-        if msg.get("role") == "system" and snippet in content:
-            updated = content.replace("\n" + snippet, "").replace(snippet, "").strip()
-            if updated:
-                cleaned.append({**msg, "content": updated})
-        else:
-            cleaned.append(msg)
-    return cleaned
+def _normalize_strict_schema(schema: dict) -> dict:
+    """Recursively normalize a JSON Schema dict for OpenAI Responses strict mode.
 
-
-def _to_gemini_contents(messages: list[dict]) -> tuple[str, list[dict]]:
-    """把 OpenAI 风格 [{role, content}] 转成 Gemini 的 (system_instruction, contents)。
-
-    - 所有普通 role=system 的消息拼成一段 system_instruction（按出现顺序换行连接）。
-    - 带 _gemini_inline=True 的尾随提示保留在当前位置（作为 user 语境块），避免被前置稀释。
-    - role=user → Gemini role "user"，role=assistant → "model"。
-    - contents 用 dict 结构（genai SDK 直接接受），保证本函数不依赖 google-genai。
+    OpenAI strict mode requires every object schema to set `additionalProperties: False`
+    and list every key in `properties` under `required`.
     """
-    system_parts: list[str] = []
-    contents: list[dict] = []
-    for msg in messages:
+    out = dict(schema)
+    schema_type = out.get("type")
+    if schema_type == "object" or "properties" in out:
+        props = out.get("properties")
+        if isinstance(props, dict):
+            out["properties"] = {
+                key: _normalize_strict_schema(val) if isinstance(val, dict) else val
+                for key, val in props.items()
+            }
+            out["required"] = list(out["properties"].keys())
+        out["additionalProperties"] = False
+    if isinstance(out.get("items"), dict):
+        out["items"] = _normalize_strict_schema(out["items"])
+    for combinator in ("anyOf", "oneOf", "allOf"):
+        if isinstance(out.get(combinator), list):
+            out[combinator] = [
+                _normalize_strict_schema(branch) if isinstance(branch, dict) else branch
+                for branch in out[combinator]
+            ]
+    return out
+
+
+def _to_responses_input(messages: list[dict]) -> tuple[str | None, list[dict]]:
+    """把内部消息列表拆分为 OpenAI Responses API 的 (instructions, input)。
+
+    - 前置连续的 role=system 消息合并为静态 instructions，便于命中长时 Prompt Cache。
+    - 出现在对话历史之后的 role=system 消息保留在原位并转为 role=developer，避免稀释尾部引导或破坏前缀缓存。
+    """
+    instructions_parts: list[str] = []
+    input_items: list[dict] = []
+    leading_system = True
+    for idx, msg in enumerate(messages):
         role = msg.get("role", "user")
         content = msg.get("content") or ""
+        has_more = idx < len(messages) - 1
+        if leading_system and role == "system" and has_more:
+            if content:
+                instructions_parts.append(content)
+            continue
+        leading_system = False
         if role == "system":
             if content:
-                if msg.get("_gemini_inline"):
-                    contents.append({"role": "user", "parts": [{"text": content}]})
-                else:
-                    system_parts.append(content)
-            continue
-        gem_role = "model" if role == "assistant" else "user"
-        contents.append({"role": gem_role, "parts": [{"text": content}]})
-    return "\n".join(system_parts), contents
+                input_items.append({"role": "developer", "content": content})
+        else:
+            input_items.append({"role": role, "content": content})
+    instructions = "\n".join(instructions_parts) if instructions_parts else None
+    return instructions, input_items
+
+
+def _extract_response_details(resp) -> tuple[str, str | None, int]:
+    """从 Responses API 返回对象提取 (raw_text, refusal_reason, web_search_calls)。"""
+    refusal_reason: str | None = None
+    search_calls = 0
+    collected_text: list[str] = []
+    for item in getattr(resp, "output", None) or ():
+        item_type = getattr(item, "type", None)
+        if item_type == "web_search_call":
+            search_calls += 1
+        elif item_type == "message":
+            for part in getattr(item, "content", None) or ():
+                part_type = getattr(part, "type", None)
+                if part_type == "refusal":
+                    refusal_reason = getattr(part, "refusal", None) or "refusal"
+                elif part_type == "output_text":
+                    text = getattr(part, "text", None)
+                    if text:
+                        collected_text.append(text)
+    output_text = getattr(resp, "output_text", None)
+    if isinstance(output_text, str) and output_text:
+        raw_text = output_text.strip()
+    else:
+        raw_text = "".join(collected_text).strip()
+    return raw_text, refusal_reason, search_calls
 
 
 class LLMClient:
-    """统一的 LLM 门面：按 config.llm_provider 在 OpenAI 兼容路径与 Gemini 原生 SDK 之间分流。
-
-    对话、记忆向量、读图与生图能力对调用方暴露相同签名，
-    切换 provider 不需要改任何 service。
-    """
+    """统一的 OpenAI Responses / Embeddings / Images LLM 门面。"""
 
     def __init__(self, config: AppConfig):
         self.config = config
         self.provider = config.llm_provider
-        if self.provider == "gemini":
-            # 惰性 import：未装 google-genai 时本模块仍可导入（纯函数 helper 可单测）
-            from google import genai
-            from google.genai import types
-
-            self._types = types
-            http_options = (
-                types.HttpOptions(base_url=config.gemini_base_url)
-                if config.gemini_base_url
-                else None
-            )
-            self._genai = genai.Client(
-                api_key=config.gemini_api_key,
-                http_options=http_options,
-            )
-            self.client = None
-        else:
-            self._genai = None
-            self._types = None
-            self.client = AsyncOpenAI(
-                base_url=config.openai_base_url,
-                api_key=config.openai_api_key,
-            )
+        self.caption_max_tokens = 256
+        self.caption_temperature = 0.2
+        self.client = AsyncOpenAI(
+            base_url=config.openai_base_url,
+            api_key=config.openai_api_key,
+        )
 
     async def close(self) -> None:
-        if self.provider == "gemini":
-            await self._genai.aio.aclose()
-            self._genai.close()
-        else:
-            await self.client.close()
+        await self.client.close()
 
     async def embed_texts(self, texts: list[str], *, purpose: str = "") -> list[list[float]] | None:
         normalized = [(text or "").strip() for text in texts]
@@ -206,38 +181,11 @@ class LLMClient:
         if any(not text for text in normalized):
             return None
         try:
-            if self.provider == "gemini":
-                config = None
-                contents = normalized
-                if self.config.embed_model.rstrip("/").endswith("gemini-embedding-001"):
-                    task_types = {
-                        "retrieval_document": "RETRIEVAL_DOCUMENT",
-                        "retrieval_query": "RETRIEVAL_QUERY",
-                    }
-                    task_type = task_types.get(purpose)
-                    if task_type:
-                        config = self._types.EmbedContentConfig(task_type=task_type)
-                elif self.config.embed_model.rstrip("/").endswith("gemini-embedding-2"):
-                    if purpose == "retrieval_query":
-                        normalized = [f"task: search result | query: {text}" for text in normalized]
-                    elif purpose == "retrieval_document":
-                        normalized = [f"title: none | text: {text}" for text in normalized]
-                    contents = [
-                        self._types.Content(parts=[self._types.Part(text=text)])
-                        for text in normalized
-                    ]
-                resp = await self._genai.aio.models.embed_content(
-                    model=self.config.embed_model,
-                    contents=contents,
-                    config=config,
-                )
-                vectors = [list(item.values) for item in (resp.embeddings or [])]
-            else:
-                resp = await self.client.embeddings.create(
-                    model=self.config.embed_model,
-                    input=normalized,
-                )
-                vectors = [list(item.embedding) for item in resp.data]
+            resp = await self.client.embeddings.create(
+                model=self.config.embed_model,
+                input=normalized,
+            )
+            vectors = [list(item.embedding) for item in resp.data]
             if len(vectors) != len(normalized):
                 log.error(
                     "embedding response count mismatch: requested=%d returned=%d",
@@ -269,11 +217,38 @@ class LLMClient:
         vectors = await self.embed_texts([text], purpose=purpose)
         return vectors[0] if vectors else None
 
-    def _openai_completion_options(self, model_name: str, max_tokens: int, temperature: float) -> dict:
-        if model_name == "gpt-6-luna":
-            # Luna uses the default temperature when reasoning is enabled.
-            return {"max_completion_tokens": max_tokens, "reasoning_effort": "low"}
-        return {"max_tokens": max_tokens, "temperature": temperature}
+    def _responses_options(
+        self,
+        model_name: str,
+        max_tokens: int,
+        temperature: float,
+        *,
+        decision: bool = False,
+        prompt_cache_key: str | None = None,
+    ) -> dict:
+        opts: dict = {
+            "max_output_tokens": max_tokens,
+            "store": False,
+        }
+        effort = (
+            getattr(self.config, "decision_reasoning_effort", "")
+            if decision
+            else getattr(self.config, "reply_reasoning_effort", "")
+        )
+        if not effort and model_name == "gpt-6-luna":
+            effort = "low"
+        if effort:
+            opts["reasoning"] = {"effort": effort}
+            if effort == "none":
+                opts["temperature"] = temperature
+        else:
+            opts["temperature"] = temperature
+        if prompt_cache_key:
+            opts["prompt_cache_key"] = prompt_cache_key
+        retention = getattr(self.config, "prompt_cache_retention", "")
+        if retention:
+            opts["prompt_cache_retention"] = retention
+        return opts
 
     async def chat_json(
         self,
@@ -285,218 +260,136 @@ class LLMClient:
         web_search: bool = False,
         response_schema: dict | None = None,
         search_prose_fallback: Callable[[str], str] | None = None,
+        prompt_cache_key: str | None = None,
     ) -> str:
-        if web_search and self.provider != "gemini":
-            raise ValueError("Web search requires the Gemini provider")
         model_name = self.config.decision_model if decision else self.config.model_name
-        if self.provider == "gemini":
-            content, clean_prose = await self._gemini_chat(
-                messages,
-                model_name=model_name,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                json_mode=True,
-                web_search=web_search,
-                response_schema=None if web_search else response_schema,
-            )
-            if web_search and not _is_json_object(content):
-                if clean_prose and search_prose_fallback is not None:
-                    log.info("gemini web_search returned prose; accepting without retry")
-                    return search_prose_fallback(content)
-                log.warning(
-                    "gemini web_search produced non-json output; retrying without web_search"
-                )
-                content, _ = await self._gemini_chat(
-                    _strip_system_snippet(
-                        messages, getattr(self.config, "web_search_prompt", "")
-                    ),
-                    model_name=model_name,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    json_mode=True,
-                    web_search=False,
-                    response_schema=response_schema,
-                )
-            return content
-        openai_messages = [
-            {k: v for k, v in msg.items() if not k.startswith("_")} for msg in messages
-        ]
-        resp = await self.client.chat.completions.create(
-            model=model_name,
-            messages=openai_messages,
-            response_format={"type": "json_object"},
-            **self._openai_completion_options(model_name, max_tokens, temperature),
+        instructions, input_items = _to_responses_input(messages)
+        if response_schema is not None:
+            text_format: dict = {
+                "format": {
+                    "type": "json_schema",
+                    "name": "structured_output",
+                    "schema": _normalize_strict_schema(response_schema),
+                    "strict": True,
+                }
+            }
+        else:
+            text_format = {"format": {"type": "json_object"}}
+
+        kwargs: dict = {
+            "model": model_name,
+            "input": input_items,
+            "text": text_format,
+            **self._responses_options(
+                model_name,
+                max_tokens,
+                temperature,
+                decision=decision,
+                prompt_cache_key=prompt_cache_key,
+            ),
+        }
+        if instructions:
+            kwargs["instructions"] = instructions
+        if web_search:
+            context_size = getattr(self.config, "web_search_context_size", "low") or "low"
+            kwargs["tools"] = [{"type": "web_search", "search_context_size": context_size}]
+
+        resp = await self.client.responses.create(**kwargs)
+        status = getattr(resp, "status", None)
+        incomplete = getattr(resp, "incomplete_details", None)
+        incomplete_reason = getattr(incomplete, "reason", None) if incomplete else None
+        raw_text, refusal_reason, search_calls = _extract_response_details(resp)
+
+        usage = getattr(resp, "usage", None)
+        input_details = getattr(usage, "input_tokens_details", None) if usage else None
+        output_details = getattr(usage, "output_tokens_details", None) if usage else None
+        cached_tokens = getattr(input_details, "cached_tokens", None) if input_details else None
+        reasoning_tokens = (
+            getattr(output_details, "reasoning_tokens", None) if output_details else None
         )
-        if resp.choices[0].finish_reason == "length":
-            raise RuntimeError("Model output exceeded token limit")
-        raw_text = (resp.choices[0].message.content or "").strip()
+        log.info(
+            "openai response model=%s response_id=%s status=%s web_search=%s search_calls=%d "
+            "cached_tokens=%s reasoning_tokens=%s chars=%d",
+            model_name,
+            getattr(resp, "id", None),
+            status,
+            web_search,
+            search_calls,
+            cached_tokens,
+            reasoning_tokens,
+            len(raw_text),
+        )
+
+        if refusal_reason:
+            raise ContentBlockedError(refusal_reason)
+        if status == "incomplete":
+            if incomplete_reason == "content_filter":
+                raise ContentBlockedError("content_filter")
+            if incomplete_reason == "max_output_tokens":
+                raise RuntimeError("Model output exceeded token limit")
+            raise RuntimeError(f"Model output incomplete: {incomplete_reason or 'unknown'}")
+        if status == "failed":
+            error = getattr(resp, "error", None)
+            code = getattr(error, "code", None) if error else None
+            raise RuntimeError(f"Model response failed: {code or 'unknown'}")
+
         content, json_error = _extract_json_text(raw_text)
         if json_error:
+            if (
+                web_search
+                and search_prose_fallback is not None
+                and _is_clean_prose(raw_text, status=status)
+            ):
+                log.info("openai web_search returned prose; accepting without retry")
+                return search_prose_fallback(raw_text)
             log.warning(
-                "openai non-json response model=%s finish_reason=%s chars=%d "
-                "json_error=%r preview=%r",
+                "openai non-json response model=%s status=%s chars=%d json_error=%r preview=%r",
                 model_name,
-                resp.choices[0].finish_reason,
+                status,
                 len(raw_text),
                 json_error,
                 raw_text[:NON_JSON_PREVIEW_CHARS],
             )
         return content
 
-    async def _gemini_chat(
-        self,
-        messages: list[dict],
-        *,
-        max_tokens: int,
-        temperature: float,
-        model_name: str,
-        json_mode: bool,
-        web_search: bool = False,
-        response_schema: dict | None = None,
-    ) -> tuple[str, bool]:
-        system_instruction, contents = _to_gemini_contents(messages)
-        config_kwargs = {
-            "temperature": temperature,
-            "max_output_tokens": max_tokens,
-        }
-        if system_instruction:
-            config_kwargs["system_instruction"] = system_instruction
-        if json_mode:
-            config_kwargs["response_mime_type"] = "application/json"
-            if response_schema is not None and not web_search:
-                config_kwargs["response_json_schema"] = response_schema
-        if web_search:
-            config_kwargs["tools"] = [self._types.Tool(google_search=self._types.GoogleSearch())]
-        try:
-            resp = await self._genai.aio.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=self._types.GenerateContentConfig(**config_kwargs),
-            )
-        except Exception as exc:
-            message = getattr(exc, "message", "") or ""
-            if self.config.gemini_api_key:
-                message = message.replace(self.config.gemini_api_key, "[REDACTED]")
-            log.warning(
-                "gemini request failed model=%s error=%s code=%s status=%s message=%r",
-                model_name,
-                type(exc).__name__,
-                getattr(exc, "code", None),
-                getattr(exc, "status", None),
-                message,
-            )
-            raise
-        raw_text = (resp.text or "").strip()
-        content = raw_text
-        json_error = ""
-        if json_mode:
-            content, json_error = _extract_json_text(raw_text)
-        candidates = resp.candidates or []
-        finish_reasons = [candidate.finish_reason for candidate in candidates]
-        part_kinds, search_queries, grounding_chunks, finish_messages = (
-            _summarize_gemini_candidates(candidates)
-        )
-        usage = resp.usage_metadata
-        block_reason = resp.prompt_feedback.block_reason if resp.prompt_feedback else None
-        blocked_finish = next(
-            (reason for reason in finish_reasons if reason in _BLOCKED_FINISH_REASONS), None
-        )
-        effective_block = block_reason or (blocked_finish if not content else None)
-        abnormal = (
-            not content
-            or bool(json_error)
-            or bool(effective_block)
-            or any(reason != "STOP" for reason in finish_reasons)
-        )
-        preview = raw_text[:NON_JSON_PREVIEW_CHARS] if json_error and raw_text else ""
-        log.log(
-            logging.WARNING if abnormal else logging.INFO,
-            "gemini response model=%s response_id=%s web_search=%s finish_reasons=%s "
-            "finish_messages=%s block_reason=%s part_kinds=%s search_queries=%d "
-            "grounding_chunks=%d max_output_tokens=%d prompt_tokens=%s output_tokens=%s "
-            "thought_tokens=%s total_tokens=%s chars=%d json_error=%r preview=%r",
-            model_name,
-            resp.response_id,
-            web_search,
-            finish_reasons,
-            finish_messages,
-            block_reason,
-            part_kinds,
-            search_queries,
-            grounding_chunks,
-            max_tokens,
-            usage.prompt_token_count if usage else None,
-            usage.candidates_token_count if usage else None,
-            usage.thoughts_token_count if usage else None,
-            usage.total_token_count if usage else None,
-            len(content),
-            json_error,
-            preview,
-        )
-        if effective_block:
-            raise ContentBlockedError(str(effective_block))
-        return content, _is_clean_prose(raw_text, finish_reasons, effective_block)
-
-    # 图片描述（读图）上限：兼顾表情包文字、美食/画面氛围与报错截图关键信息。
-    caption_max_tokens = 250
-    caption_temperature = 0.3
-
-    async def describe_image(
-        self, image_bytes: bytes, *, mime_type: str = "image/jpeg"
+    async def caption_image(
+        self, image_bytes: bytes, mime_type: str = "image/png"
     ) -> str | None:
-        """看图并用简洁中文描述内容（≤150字，保留图上关键文字）。
-
-        复用 CHAT_MODEL（两边后端的主力 chat 模型都有 vision），失败安静返回 None。
-        字节只在内存里过一遍，不落盘。
-        """
         if not image_bytes:
             return None
-        if image_bytes[:8] == b"\x89PNG\r\n\x1a\n":
-            mime_type = "image/png"
-        elif image_bytes[:6] in (b"GIF87a", b"GIF89a"):
-            mime_type = "image/gif"
         prompt = (
-            "用简洁中文描述这张图片（≤150字）：先说画面主体和气氛；"
+            "用简洁的中文描述这张图片的内容（1-3句话）：画面主体、动作、场景、情绪。"
             "如果是表情包、聊天截图或报错截图，务必摘录图上可见的关键文字；"
             "只描述看到的，不编造。"
         )
         try:
-            if self.provider == "gemini":
-                assert self._genai is not None
-                assert self._types is not None
-                resp = await self._genai.aio.models.generate_content(
-                    model=self.config.model_name,
-                    contents=[
-                        self._types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
-                        prompt,
-                    ],
-                    config=self._types.GenerateContentConfig(
-                        temperature=self.caption_temperature,
-                        max_output_tokens=self.caption_max_tokens,
-                    ),
-                )
-                return (resp.text or "").strip() or None
-            assert self.client is not None
             b64 = base64.b64encode(image_bytes).decode("ascii")
-            resp = await self.client.chat.completions.create(
+            resp = await self.client.responses.create(
                 model=self.config.model_name,
-                messages=[
+                input=[
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": prompt},
+                            {"type": "input_text", "text": prompt},
                             {
-                                "type": "image_url",
-                                "image_url": {"url": f"data:{mime_type};base64,{b64}"},
+                                "type": "input_image",
+                                "image_url": f"data:{mime_type};base64,{b64}",
+                                "detail": "auto",
                             },
                         ],
                     }
                 ],
-                **self._openai_completion_options(
-                    self.config.model_name, self.caption_max_tokens, self.caption_temperature
+                **self._responses_options(
+                    self.config.model_name,
+                    self.caption_max_tokens,
+                    self.caption_temperature,
+                    decision=True,
                 ),
             )
-            return (resp.choices[0].message.content or "").strip() or None
+            raw_text, refusal_reason, _ = _extract_response_details(resp)
+            if refusal_reason:
+                return None
+            return raw_text or None
         except Exception as exc:
             log.warning("image caption failed: %s", type(exc).__name__)
             return None
@@ -514,9 +407,6 @@ class LLMClient:
                 "场景不能覆盖固定视觉规范，特别是只有鲸鳍耳、没有人耳。",
             )
         )
-        if self.provider == "gemini":
-            return await self._gemini_image(prompt)
-        assert self.client is not None
         try:
             with (ROOT_DIR / "dafeiyu" / "web" / "character.png").open("rb") as reference:
                 resp = await self.client.images.edit(
@@ -539,34 +429,3 @@ class LLMClient:
         except Exception as exc:
             log.warning("image base64 decode failed: %s", type(exc).__name__)
             return None
-
-    async def _gemini_image(self, prompt: str) -> bytes | None:
-        try:
-            assert self._genai is not None
-            assert self._types is not None
-            resp = await self._genai.aio.models.generate_content(
-                model=self.config.image_model,
-                contents=[
-                    self._types.Part.from_bytes(
-                        data=(ROOT_DIR / "dafeiyu" / "web" / "character.png").read_bytes(),
-                        mime_type="image/png",
-                    ),
-                    prompt,
-                ],
-                config=self._types.GenerateContentConfig(
-                    response_modalities=["IMAGE"],
-                ),
-            )
-        except Exception as exc:
-            log.warning("gemini image generation failed: %s", type(exc).__name__)
-            return None
-        candidates = getattr(resp, "candidates", None) or []
-        for cand in candidates:
-            content = getattr(cand, "content", None)
-            parts = getattr(content, "parts", None) or []
-            for part in parts:
-                inline = getattr(part, "inline_data", None)
-                if inline and getattr(inline, "data", None):
-                    return inline.data
-        log.warning("gemini image response had no inline image data")
-        return None

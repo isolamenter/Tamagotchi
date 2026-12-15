@@ -54,7 +54,25 @@ class DialogueDecisionTests(unittest.IsolatedAsyncioTestCase):
         await self.reply.generate(self.cid, [item], set())
         self.assertEqual(recall.call_args.kwargs["query"], item.text)
         self.assertEqual(recall.call_args.kwargs["subject_ids"], {"alice"})
-        self.assertIn("人物路由暂不可用", self.c.llm.chat_calls[0][0]["content"])
+        tail_system = "\n".join(
+            m["content"] for m in self.c.llm.chat_calls[0][1:] if m["role"] == "system"
+        )
+        self.assertIn("人物路由暂不可用", tail_system)
+        self.assertNotIn("人物路由暂不可用", self.c.llm.chat_calls[0][0]["content"])
+
+    async def test_jit_recall_skips_embedding_when_need_memory_is_false(self):
+        item = await self.c.services.incoming.parse(event("@_bot 早安呀"))
+        self.c.llm.decision_responses.append(
+            dialogue_decision([], intent="casual", mode="reaction", need_memory=False)
+        )
+        embed = AsyncMock(return_value=[[1.0, 0.0, 0.0]])
+        self.c.llm.embed_texts = embed
+        await self.reply.generate(self.cid, [item], set())
+        self.assertEqual(embed.await_count, 0)
+        self.assertEqual(
+            self.c.llm.call_options[-1].get("prompt_cache_key"),
+            f"dafeiyu:reply:{self.cid}",
+        )
 
     async def set_pending_topic(self):
         now = time.time()
