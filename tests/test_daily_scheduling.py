@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from tests.helpers import container
+from tests.helpers import container, participation_eval
 
 
 class DailySchedulingTests(unittest.IsolatedAsyncioTestCase):
@@ -101,7 +101,7 @@ class DailySchedulingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_negative_decision_is_persisted_across_restart_and_not_recharged(self):
         await self.add()
-        self.c.llm.responses.append('{"should_speak":false}')
+        self.c.llm.responses.append(participation_eval())
         self.assertFalse(await self.tick())
         self.assertFalse(await self.tick(self.now + 600))
         self.assertEqual(len(self.c.llm.calls), 1)
@@ -126,7 +126,7 @@ class DailySchedulingTests(unittest.IsolatedAsyncioTestCase):
         state = await self.c.conversation_repo.load_conversation_state(self.cid)
         state.update(last_proactive_topic="同词不同语义", last_proactive_answered=False)
         self.c.llm.responses.append(
-            json.dumps({"should_speak": True, "reason": "新内容", "topic": "同词不同语义"})
+            participation_eval(open_topic=0.8, reason="新内容", topic="同词不同语义")
         )
         with patch("dafeiyu.services.autonomous_service.time.time", return_value=now):
             self.assertEqual(
@@ -142,7 +142,9 @@ class DailySchedulingTests(unittest.IsolatedAsyncioTestCase):
                 await self.add(ts=now)
                 self.c.llm.responses.extend(
                     [
-                        '{"should_speak":true,"reason":"有新内容可接话","topic":"新话题"}',
+                        participation_eval(
+                            open_topic=0.8, reason="有新内容可接话", topic="新话题"
+                        ),
                         '{"reply_mode":"normal","reply":"我也来聊一句。"}',
                     ]
                 )
@@ -156,27 +158,36 @@ class DailySchedulingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await self.tick(now + 1801))
                 self.assertEqual(len(self.c.llm.calls), calls)
 
-    async def test_cooldowns_still_prevent_ordinary_outward_calls_at_night(self):
+    async def test_min_gap_and_soft_cooldown_gate_interjections_at_night(self):
         now = self.now + 7200  # 21:00 local
-        for recent_state in (
-            {"last_reply_ts": now - 30},
-            {"last_proactive_ts": now - 300, "last_proactive_answered": True},
-            {"last_proactive_ts": now - 900, "last_proactive_answered": False},
-        ):
-            with self.subTest(state=recent_state):
-                await self.c.conversation_repo.mutate_state(
-                    self.cid,
-                    lambda s, values=recent_state: {
-                        **s,
-                        "last_reply_ts": 0,
-                        "last_proactive_ts": 0,
-                        **values,
-                    },
-                )
-                await self.add(ts=now)
-                self.assertFalse(await self.tick(now))
-                self.assertEqual(self.c.llm.calls, [])
-                self.assertEqual(self.c.feishu.calls, [])
+        # Within hard min_interject_gap_sec (30s): zero model calls.
+        await self.c.conversation_repo.mutate_state(
+            self.cid,
+            lambda s: {**s, "last_reply_ts": now - 10, "last_proactive_ts": 0},
+        )
+        await self.add(ts=now)
+        self.assertFalse(await self.tick(now))
+        self.assertEqual(self.c.llm.calls, [])
+        self.assertEqual(self.c.feishu.calls, [])
+
+        # Past min gap but inside soft cooldown: medium open_topic (0.65) is below dynamic
+        # threshold (~0.70 at 300s/600s), so it evaluates without speaking.
+        await self.c.conversation_repo.mutate_state(
+            self.cid,
+            lambda s: {
+                **s,
+                "last_reply_ts": 0,
+                "last_proactive_ts": now - 300,
+                "last_proactive_answered": True,
+            },
+        )
+        await self.add("普通闲聊", ts=now)
+        self.c.llm.responses.append(
+            participation_eval(open_topic=0.65, reason="一般话题", topic="闲聊")
+        )
+        self.assertFalse(await self.tick(now))
+        self.assertEqual(len(self.c.llm.calls), 1)
+        self.assertEqual(self.c.feishu.calls, [])
 
     async def test_failed_evaluation_retries_with_backoff_not_checkpoint_advance(self):
         await self.add()
@@ -206,9 +217,9 @@ class DailySchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([c for c in self.c.feishu.calls if c[0] == "card"]), 1)
 
     async def test_next_tick_delay_wakes_right_after_scheduled_hour(self):
-        # 09:55:00 local -> wakes at 10:00:01 local (301s), shorter than tick_interval_sec (600s).
-        before_dream = self.now - 9 * 3600 - 300
-        self.assertAlmostEqual(self.auto._next_tick_delay(before_dream), 301.0, places=3)
-        # 10:00:01 local -> next scheduled hour is 19:00, so regular tick_interval_sec (600s) applies.
+        # 09:59:30 local -> wakes at 10:00:01 local (31s), shorter than tick_interval_sec (60s).
+        before_dream = self.now - 9 * 3600 - 30
+        self.assertAlmostEqual(self.auto._next_tick_delay(before_dream), 31.0, places=3)
+        # 10:00:01 local -> next scheduled hour is 19:00, so regular tick_interval_sec (60s) applies.
         just_after = self.now - 9 * 3600 + 1
-        self.assertAlmostEqual(self.auto._next_tick_delay(just_after), 600.0, places=3)
+        self.assertAlmostEqual(self.auto._next_tick_delay(just_after), 60.0, places=3)

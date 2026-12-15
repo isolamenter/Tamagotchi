@@ -127,7 +127,6 @@ def build_container(config: AppConfig) -> AppContainer:
         delivery,
         llm,
         style,
-        autonomous,
     )
     services = AppServices(
         reply, observer, autonomous, memory, style, incoming, delivery, consolidation, scheduled

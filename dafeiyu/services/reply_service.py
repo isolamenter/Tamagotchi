@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import time
 from dataclasses import replace
 
 from dafeiyu.config import AppConfig
@@ -14,7 +13,6 @@ from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
 from dafeiyu.repositories.system_repo import SystemRepository
 from dafeiyu.runtime import RuntimeState
-from dafeiyu.services.autonomous_service import AutonomousService
 from dafeiyu.services.delivery import DeliveryService
 from dafeiyu.services.incoming import IncomingMessage, IncomingService
 from dafeiyu.services.memory_service import MemoryService
@@ -40,17 +38,11 @@ class ReplyService:
         delivery: DeliveryService,
         llm: LLMClient,
         style: StyleService,
-        autonomous: AutonomousService,
     ):
         self.config, self.runtime, self.context = config, runtime, context
         self.conversations, self.messages, self.system = conversations, messages, system
         self.memory, self.observer, self.incoming = memory, observer, incoming
-        self.delivery, self.llm, self.style, self.autonomous = (
-            delivery,
-            llm,
-            style,
-            autonomous,
-        )
+        self.delivery, self.llm, self.style = delivery, llm, style
 
     async def _recall(
         self,
@@ -117,24 +109,6 @@ class ReplyService:
             recall = ""
         return recall, decision
 
-    async def _remember_chat_type(self, conversation_id: int, chat_type: str) -> None:
-        normalized = "p2p" if chat_type == "p2p" else "group"
-        if self.runtime.chat_types.get(conversation_id) == normalized:
-            return
-        self.runtime.chat_types[conversation_id] = normalized
-        await self.system.set_sys_cache(f"chat_type:{conversation_id}", normalized)
-
-    async def _chat_type(self, conversation_id: int, items: list[IncomingMessage]) -> str:
-        if items and items[-1].chat_type:
-            return "p2p" if items[-1].chat_type == "p2p" else "group"
-        cached = self.runtime.chat_types.get(conversation_id)
-        if cached:
-            return cached
-        stored = await self.system.get_sys_cache(f"chat_type:{conversation_id}")
-        chat_type = "p2p" if stored == "p2p" else "group"
-        self.runtime.chat_types[conversation_id] = chat_type
-        return chat_type
-
     async def _quoted_context(self, conversation_id: int, parent_id: str) -> str:
         if not parent_id:
             return ""
@@ -154,9 +128,7 @@ class ReplyService:
     async def generate(
         self, conversation_id: int, items: list[IncomingMessage], current_ids: set[int]
     ) -> GeneratedReply:
-        web_search = self.config.web_search_enabled
         people: dict[str, str] = {}
-        chat_type = await self._chat_type(conversation_id, items)
         history, state = await self.conversations.load_conversation_context(conversation_id)
         history = [row for row in history if row["id"] not in current_ids]
         query = "\n".join(item.text for item in items)
@@ -184,6 +156,7 @@ class ReplyService:
             recall_task.cancel()
             await asyncio.gather(recall_task, style_task, return_exceptions=True)
             raise
+        web_search = self.config.web_search_enabled and decision.need_web_search
         static_system = "\n".join(
             part
             for part in (
@@ -197,10 +170,9 @@ class ReplyService:
             static_system,
             history,
             people,
-            chat_type=chat_type,
         )
         last_ts = float(history[-1].get("ts") or 0.0) if history else 0.0
-        time_notice = self.context.current_time_notice(chat_type=chat_type, last_message_ts=last_ts)
+        time_notice = self.context.current_time_notice(last_message_ts=last_ts)
         tail_parts = [
             part
             for part in (
@@ -230,7 +202,6 @@ class ReplyService:
                         people=people,
                         sender_open_id=item.sender_open_id,
                         mentions=item.mentions,
-                        chat_type=chat_type,
                         quoted_context=quoted,
                     ),
                 }
@@ -284,18 +255,8 @@ class ReplyService:
                 >= self.config.observer_flush_max_count
             ):
                 await self.observer.flush_observer_buffer(conversation_id)
-            if self.config.event_interject_enabled:
-                self.runtime.interject_deadlines[conversation_id] = (
-                    time.monotonic() + self.config.event_interject_debounce_sec
-                )
-                task = self.runtime.interject_tasks.get(conversation_id)
-                if task is None or task.done():
-                    self.runtime.interject_tasks[conversation_id] = self.runtime.spawn(
-                        self.maybe_event_interject(conversation_id, message.chat_id)
-                    )
             return
         conversation_id = await self.conversations.get_or_create_conversation(message.chat_id)
-        await self._remember_chat_type(conversation_id, message.chat_type)
         self.runtime.chat_pending_messages.setdefault(conversation_id, []).append(message)
         async with self.runtime.chat_lock(conversation_id):
             while self.runtime.chat_pending_messages.get(conversation_id):
@@ -395,7 +356,7 @@ class ReplyService:
                 conversation_id,
                 last.chat_id,
                 reply.text,
-                reply_to=last.message_id if last.chat_type != "p2p" else "",
+                reply_to=last.message_id,
                 mode=reply.mode,
                 meme_user_text=(items[0].evidence_text or "")
                 if generated and len(items) == 1
@@ -412,37 +373,3 @@ class ReplyService:
             return
         if await self.messages.count_unsummarized(conversation_id) > self.config.compress_threshold:
             self.runtime.spawn(self.memory.compress_conversation_memory(conversation_id))
-
-    async def maybe_event_interject(self, conversation_id: int, chat_id: str) -> None:
-        while True:
-            deadline = self.runtime.interject_deadlines.get(conversation_id, 0.0)
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                await asyncio.sleep(remaining)
-                continue
-            self.runtime.interject_deadlines.pop(conversation_id, None)
-            if self.runtime.chat_pending_messages.get(conversation_id):
-                return
-            await self.observer.flush_observer_buffer(conversation_id)
-            if await self.autonomous.maybe_interject(conversation_id, chat_id):
-                return
-            # A follow-up arriving immediately after our reply can still be fresh when
-            # the normal cooldown ends. Reuse the same event task instead of bypassing it.
-            state = await self.conversations.load_conversation_state(conversation_id)
-            now = time.time()
-            delay = self.autonomous.cooldown_remaining(state, now)
-            if delay <= 0 or self.autonomous.state_domain.is_weekend_rest(now):
-                return
-            status = await self.conversations.evaluation_status(conversation_id)
-            _, fresh = await self.autonomous.fresh_activity(
-                conversation_id, state, status["until_id"], now
-            )
-            freshness = float(
-                self.config.settings.get("autonomous", {}).get("fresh_activity_sec", 180)
-            )
-            if not fresh or now + delay - fresh[-1]["ts"] >= freshness:
-                return
-            self.runtime.interject_deadlines[conversation_id] = max(
-                self.runtime.interject_deadlines.get(conversation_id, 0.0),
-                time.monotonic() + delay,
-            )

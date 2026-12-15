@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import tempfile
 import time
@@ -9,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from tests.helpers import container, dialogue_decision, event
+from tests.helpers import container, dialogue_decision, event, participation_eval
 
 
 class DialogueDecisionTests(unittest.IsolatedAsyncioTestCase):
@@ -74,14 +73,43 @@ class DialogueDecisionTests(unittest.IsolatedAsyncioTestCase):
             f"dafeiyu:reply:{self.cid}",
         )
 
-    async def set_pending_topic(self):
+    async def test_need_web_search_gates_reply_search_tool(self):
+        item = await self.c.services.incoming.parse(event("@_bot 今天北京天气怎么样"))
+        self.c.llm.decision_responses.append(
+            dialogue_decision(
+                ["alice"],
+                intent="knowledge",
+                mode="normal",
+                need_memory=False,
+                need_web_search=True,
+            )
+        )
+        await self.reply.generate(self.cid, [item], set())
+        self.assertTrue(self.c.llm.call_options[-1]["web_search"])
+        self.assertIn(self.c.config.web_search_prompt, self.c.llm.chat_calls[-1][0]["content"])
+
+        casual = await self.c.services.incoming.parse(event("@_bot 早安"))
+        self.c.llm.decision_responses.append(
+            dialogue_decision(
+                ["alice"],
+                intent="casual",
+                mode="reaction",
+                need_memory=False,
+                need_web_search=False,
+            )
+        )
+        await self.reply.generate(self.cid, [casual], set())
+        self.assertFalse(self.c.llm.call_options[-1]["web_search"])
+        self.assertNotIn(self.c.config.web_search_prompt, self.c.llm.chat_calls[-1][0]["content"])
+
+    async def set_pending_topic(self, age_sec=60):
         now = time.time()
         await self.c.conversation_repo.mutate_state(
             self.cid,
             lambda s: {
                 **s,
                 "last_proactive_topic": "午饭吃什么",
-                "last_proactive_ts": now - 10,
+                "last_proactive_ts": now - age_sec,
                 "last_proactive_answered": False,
             },
         )
@@ -97,8 +125,10 @@ class DialogueDecisionTests(unittest.IsolatedAsyncioTestCase):
         state = await self.c.conversation_repo.load_conversation_state(self.cid)
         self.assertTrue(state["last_proactive_answered"])
 
-    async def test_observer_acknowledgement_during_cooldown_updates_state_without_speaking(self):
-        await self.set_pending_topic()
+    async def test_soft_cooldown_blocks_low_score_but_updates_answered_and_allows_high_continuation(
+        self,
+    ):
+        await self.set_pending_topic(age_sec=60)
         await self.c.message_repo.append_message(
             self.cid,
             "user",
@@ -108,19 +138,21 @@ class DialogueDecisionTests(unittest.IsolatedAsyncioTestCase):
             source="observer",
             source_message_id="observer-1",
         )
+        # Score 0.65 is below soft-cooldown threshold (~0.84 at 60s/1800s), so it does not speak
+        # yet still marks the proactive topic as answered and skips embedding during eval.
+        embed = AsyncMock(return_value=[[1.0, 0.0, 0.0]])
+        self.c.llm.embed_texts = embed
         self.c.llm.responses.append(
-            json.dumps(
-                {
-                    "should_speak": True,
-                    "reason": "回答鱼的问题",
-                    "topic": "午饭",
-                    "continuation": True,
-                    "proactive_answered": True,
-                }
+            participation_eval(
+                open_topic=0.65,
+                reason="回答鱼的问题",
+                topic="午饭",
+                answered=True,
             )
         )
         result = await self.auto.maybe_interject(self.cid, "chat-fixture")
         self.assertFalse(result)
+        self.assertEqual(embed.await_count, 0)
         self.assertTrue(
             (await self.c.conversation_repo.load_conversation_state(self.cid))[
                 "last_proactive_answered"
@@ -130,10 +162,12 @@ class DialogueDecisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[新消息]", self.c.llm.calls[-1][-1]["content"])
         self.assertEqual(len(self.c.llm.calls), 1)
 
-    async def test_observer_followup_rechecks_at_normal_cooldown_boundary(self):
-        self.auto.config = replace(self.auto.config, proactive_reply_cooldown_sec=0.05)
+    async def test_high_continuation_speaks_during_soft_cooldown_and_other_directed_attenuates(
+        self,
+    ):
+        self.auto.config = replace(self.auto.config, proactive_min_gap_sec=0.0)
         await self.c.conversation_repo.mutate_state(
-            self.cid, lambda s: {**s, "last_reply_ts": time.time()}
+            self.cid, lambda s: {**s, "last_reply_ts": time.time() - 5}
         )
         await self.c.message_repo.append_message(
             self.cid,
@@ -144,37 +178,67 @@ class DialogueDecisionTests(unittest.IsolatedAsyncioTestCase):
             source="observer",
             source_message_id="observer-2",
         )
+        # continuation=0.92 clears high_threshold=0.85 even right after a reply.
         self.c.llm.responses.extend(
             [
-                json.dumps(
-                    {
-                        "should_speak": True,
-                        "reason": "明确追问",
-                        "topic": "继续解释",
-                        "continuation": True,
-                        "proactive_answered": False,
-                    }
+                participation_eval(
+                    continuation=0.92,
+                    other_directed=0.9,
+                    reason="明确追问",
+                    topic="继续解释",
                 ),
                 json.dumps({"reply_mode": "normal", "reply": "接下来是第二步。"}),
             ]
         )
-        await asyncio.wait_for(self.reply.maybe_event_interject(self.cid, "chat-fixture"), 1)
+        self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.assertEqual(len(self.c.llm.calls), 2)
         self.assertIn("群友正在延续与你的对话", self.c.llm.chat_calls[0][-2]["content"])
         self.assertEqual(self.c.feishu.calls[-1][0], "text")
 
+    async def test_unanswered_eval_backoff_reduces_repeated_calls(self):
+        now = time.time()
+        await self.set_pending_topic(age_sec=60)
+        await self.c.message_repo.append_message(
+            self.cid,
+            "user",
+            "水群一句",
+            sender_open_id="alice",
+            is_observer=True,
+            source="observer",
+            ts=now,
+        )
+        self.c.llm.responses.append(participation_eval(open_topic=0.1, reason="水群", topic="水群"))
+        self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
+        self.assertEqual(len(self.c.llm.calls), 1)
+        # Another message 120s later: still within unanswered_eval_backoff_sec (300s) -> skipped.
+        await self.c.message_repo.append_message(
+            self.cid,
+            "user",
+            "又水一句",
+            sender_open_id="bob",
+            is_observer=True,
+            source="observer",
+            ts=now + 120,
+        )
+        state = await self.c.conversation_repo.load_conversation_state(self.cid)
+        status = await self.c.conversation_repo.evaluation_status(self.cid)
+        self.assertEqual(self.auto.eval_interval_sec(state, status), 300.0)
+
     async def test_invalid_flags_do_not_mark_topic_or_send(self):
-        await self.set_pending_topic()
+        await self.set_pending_topic(age_sec=60)
         await self.c.message_repo.append_message(
             self.cid, "user", "无关消息", is_observer=True, source="observer"
         )
         self.c.llm.responses.append(
             json.dumps(
                 {
-                    "should_speak": True,
+                    "continuation": 0.9,
+                    "bot_relevance": 0.0,
+                    "open_topic": 0.0,
+                    "other_directed": 0.0,
                     "reason": "回复",
                     "topic": "无关",
-                    "continuation": True,
+                    "reaction": "",
                     "proactive_answered": "true",
                 }
             )

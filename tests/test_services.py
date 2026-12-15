@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import tempfile
 import time
 import unittest
@@ -12,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from dafeiyu.domain.reply import ConversationDecision, GeneratedReply
 from dafeiyu.integrations.llm_client import LLMClient
-from tests.helpers import container, event, meme_selection
+from tests.helpers import container, dialogue_decision, event, meme_selection, participation_eval
 
 
 class ReplyContractTests(unittest.TestCase):
@@ -42,11 +41,11 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.c.runtime.close()
         self.tmp.cleanup()
 
-    async def test_p2p_needs_no_identity_lookup(self):
+    async def test_p2p_message_is_ignored(self):
         message = await self.c.services.incoming.parse(
             event("你好", chat_type="p2p", mention=False)
         )
-        self.assertTrue(message.direct)
+        self.assertIsNone(message)
         self.assertFalse(self.c.feishu.calls)
 
     async def test_bot_address_is_not_chat_content(self):
@@ -116,6 +115,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         for enabled in (True, False):
             with self.subTest(web_search_enabled=enabled):
                 self.c.services.reply.config = replace(self.c.config, web_search_enabled=enabled)
+                self.c.llm.decision_responses.append(
+                    dialogue_decision(["alice"], intent="knowledge", need_web_search=True)
+                )
                 with patch.object(
                     self.c.llm, "chat_json", AsyncMock(wraps=self.c.llm.chat_json)
                 ) as chat:
@@ -282,7 +284,11 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(self.c.llm.calls)
         state["last_reply_ts"] = time.time()
-        self.assertTrue(self.c.services.autonomous.cooling_down(state, time.time()))
+        self.assertGreater(self.c.services.autonomous.min_gap_remaining(state, time.time()), 0)
+        self.assertGreater(
+            self.c.services.autonomous.speak_threshold(state, time.time()),
+            self.c.config.proactive_base_threshold,
+        )
 
     async def test_evaluator_sees_own_reply_and_honors_unanswered_topic(self):
         for role, text in [
@@ -293,7 +299,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             await self.c.message_repo.append_message(self.cid, role, text)
         state = await self.c.conversation_repo.load_conversation_state(self.cid)
         self.c.llm.responses.append(
-            json.dumps({"should_speak": True, "reason": "能接梗", "topic": "同一话题"})
+            participation_eval(open_topic=0.8, reason="能接梗", topic="同一话题")
         )
         result = await self.c.services.autonomous.evaluate_proactive_speaking(self.cid, state)
         self.assertEqual(result, ("能接梗", "同一话题"))
@@ -301,7 +307,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("刚说过", self.c.llm.calls[-1][-1]["content"])
         state.update(last_proactive_topic="同一话题", last_proactive_answered=False)
         self.c.llm.responses.append(
-            json.dumps({"should_speak": True, "reason": "接着说", "topic": "同一话题"})
+            participation_eval(open_topic=0.8, reason="接着说", topic="同一话题")
         )
         self.assertIsNone(
             await self.c.services.autonomous.evaluate_proactive_speaking(self.cid, state)
@@ -406,9 +412,11 @@ class DisplayNameTests(unittest.IsolatedAsyncioTestCase):
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
         self.assertEqual(rows[-2]["sender_name"], "")
 
-    async def test_p2p_and_looked_up_names_do_not_enter_content(self):
+    async def test_looked_up_names_do_not_enter_content(self):
         self.c.feishu.member_names = {"alice": "小夏", "other": "小明"}
-        await self.c.services.incoming.parse(event("你好", chat_type="p2p", mention=False))
+        self.assertIsNone(
+            await self.c.services.incoming.parse(event("你好", chat_type="p2p", mention=False))
+        )
         self.assertEqual(self.c.feishu.member_calls, [])
         data = event("@_bot 你看 @_other")
         data["message"]["mentions"].append({"key": "@_other", "id": {"open_id": "other"}})

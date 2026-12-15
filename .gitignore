@@ -24,12 +24,11 @@ chat_merged_*.txt
 .DS_Store
 Thumbs.db
 
-# claude
+# claude / local agent overrides
 .claude/
-CLAUDE.md
 .antigravitycli/
 .vscode
-AGENTS.md
+*.local.md
 *.db
 .serena
 

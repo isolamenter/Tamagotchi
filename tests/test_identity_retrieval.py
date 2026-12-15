@@ -73,7 +73,6 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         return IncomingMessage(
             "current-message",
             "chat-fixture",
-            "group",
             "alice",
             "阿丽",
             text,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 
 from dafeiyu.config import AppConfig
@@ -22,18 +23,51 @@ from dafeiyu.services.style_service import StyleService
 log = logging.getLogger("dafeiyu")
 PROACTIVE_REACTIONS = frozenset({"LAUGH", "THUMBSUP", "HEART", "APPLAUSE", "JIAYI", "SMILE", "OK"})
 PROACTIVE_REACTION_TIMEOUT_SEC = 2.0
+PARTICIPATION_SCORE_FIELDS = (
+    "continuation",
+    "bot_relevance",
+    "open_topic",
+    "other_directed",
+)
 PARTICIPATION_JSON_SCHEMA = {
     "type": "object",
     "properties": {
-        "should_speak": {"type": "boolean"},
+        "continuation": {"type": "number"},
+        "bot_relevance": {"type": "number"},
+        "open_topic": {"type": "number"},
+        "other_directed": {"type": "number"},
         "reason": {"type": "string"},
         "topic": {"type": "string"},
         "reaction": {"type": "string"},
-        "continuation": {"type": "boolean"},
         "proactive_answered": {"type": "boolean"},
     },
-    "required": ["should_speak", "reason", "topic"],
+    "required": [
+        "continuation",
+        "bot_relevance",
+        "open_topic",
+        "other_directed",
+        "reason",
+        "topic",
+        "reaction",
+        "proactive_answered",
+    ],
 }
+
+
+def compute_participation_score(data: dict) -> tuple[float, float]:
+    """Validate 4 signal scores in [0, 1] and return (score, continuation)."""
+    scores: dict[str, float] = {}
+    for key in PARTICIPATION_SCORE_FIELDS:
+        raw = data.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ValueError(f"invalid participation score: {key}")
+        val = float(raw)
+        if not math.isfinite(val) or not 0.0 <= val <= 1.0:
+            raise ValueError(f"out-of-range participation score: {key}")
+        scores[key] = val
+    continuation = scores["continuation"]
+    ambient = max(scores["bot_relevance"], scores["open_topic"]) * (1.0 - scores["other_directed"])
+    return max(continuation, ambient), continuation
 
 
 class AutonomousService:
@@ -65,29 +99,38 @@ class AutonomousService:
         self.conversation_tasks = {}
         self.scheduled = None
 
-    def cooldown_remaining(self, state: dict, now: float) -> float:
-        delay = (
+    def min_gap_remaining(self, state: dict, now: float) -> float:
+        last_ts = max(state["last_proactive_ts"], state["last_reply_ts"])
+        if last_ts <= 0:
+            return 0.0
+        return max(0.0, last_ts + self.config.proactive_min_gap_sec - now)
+
+    def speak_threshold(self, state: dict, now: float) -> float:
+        last_ts = max(state["last_proactive_ts"], state["last_reply_ts"])
+        if last_ts <= 0:
+            return self.config.proactive_base_threshold
+        elapsed = max(0.0, now - last_ts)
+        window = (
             self.config.proactive_cooldown_sec
             if state["last_proactive_answered"]
             else self.config.unanswered_cooldown_sec
         )
-        return max(
-            0.0,
-            state["last_proactive_ts"] + delay - now,
-            state["last_reply_ts"] + self.config.proactive_reply_cooldown_sec - now,
-        )
+        if window <= 0 or elapsed >= window:
+            return self.config.proactive_base_threshold
+        ratio = 1.0 - (elapsed / window)
+        return self.config.proactive_base_threshold + (
+            self.config.proactive_high_threshold - self.config.proactive_base_threshold
+        ) * ratio
 
-    def cooling_down(self, state: dict, now: float) -> bool:
-        return self.cooldown_remaining(state, now) > 0
-
-    async def _chat_type(self, conversation_id: int) -> str:
-        cached = self.runtime.chat_types.get(conversation_id)
-        if cached:
-            return cached
-        stored = await self.system.get_sys_cache(f"chat_type:{conversation_id}")
-        chat_type = "p2p" if stored == "p2p" else "group"
-        self.runtime.chat_types[conversation_id] = chat_type
-        return chat_type
+    def eval_interval_sec(self, state: dict, status: dict) -> float:
+        base = max(1.0, min(55.0, float(self.config.tick_interval_sec) - 5.0))
+        if (
+            state["last_proactive_topic"]
+            and not state["last_proactive_answered"]
+            and status["last_attempt"] >= state["last_proactive_ts"]
+        ):
+            return max(base, self.config.unanswered_eval_backoff_sec)
+        return base
 
     async def prepare_reply(
         self,
@@ -100,7 +143,6 @@ class AutonomousService:
         subject_ids: set[str] | None = None,
         include_visual_spec: bool = False,
     ) -> tuple[GeneratedReply, frozenset[str]]:
-        chat_type = await self._chat_type(conversation_id)
         history, _ = await self.conversations.load_conversation_context(conversation_id)
         people: dict[str, str] = {}
         recall = await self.memory.build_recall_block(
@@ -120,10 +162,9 @@ class AutonomousService:
             "\n\n".join(part for part in static_parts if part),
             history,
             people,
-            chat_type=chat_type,
         )
         last_ts = float(history[-1].get("ts") or 0.0) if history else 0.0
-        time_notice = self.context.current_time_notice(chat_type=chat_type, last_message_ts=last_ts)
+        time_notice = self.context.current_time_notice(last_message_ts=last_ts)
         tail_parts = [
             part
             for part in (
@@ -286,33 +327,16 @@ class AutonomousService:
             )
             for r in rows[-8:]
         ]
-        memory_hint = ""
-        if conversation_id is not None:
-            query, subjects = self._recent_query_and_subjects(rows)
-            if query:
-                try:
-                    memory_hint = await self.memory.build_recall_block(
-                        conversation_id,
-                        query=query,
-                        k_relevant=3,
-                        k_recent=1,
-                        subject_ids=subjects,
-                        people=people,
-                    )
-                except Exception as exc:
-                    log.warning("proactive recall unavailable: %s", type(exc).__name__)
-                    memory_hint = ""
         clock = self.state_domain.format_local_clock(now)
         user_payload = (
             f"当前时间：{clock}\n"
             + "最近群聊：\n"
             + "\n".join(lines)
-            + (memory_hint[:1500] if memory_hint else "")
             + "\n上次主动话题："
             + state["last_proactive_topic"]
             + "\n上次主动话题是否已被人回应："
             + str(state["last_proactive_answered"])
-            + "\n若上次未获回应，避免语义重复；不要只比话题字面。只有新消息提供自然参与价值才说话。"
+            + "\n若上次未获回应，避免语义重复；不要只比话题字面。请客观给各维度打分。"
         )
         data = json.loads(
             await self.llm.chat_json(
@@ -328,21 +352,28 @@ class AutonomousService:
                 ],
                 max_tokens=350,
                 decision=True,
-                temperature=0.3,
+                temperature=0.0,
                 response_schema=PARTICIPATION_JSON_SCHEMA,
             )
         )
-        if not isinstance(data, dict) or type(data.get("should_speak")) is not bool:
+        if not isinstance(data, dict):
             raise ValueError("invalid participation decision")
-        if data["should_speak"] and (
-            not isinstance(data.get("reason"), str) or not isinstance(data.get("topic"), str)
-        ):
-            raise ValueError("invalid participation reason/topic")
-        continuation = data.get("continuation", False)
+        score, continuation = compute_participation_score(data)
         answered = data.get("proactive_answered", False)
-        if type(continuation) is not bool or type(answered) is not bool:
+        if type(answered) is not bool:
             raise ValueError("invalid participation flags")
-        if data["should_speak"] is not True:
+        if not isinstance(data.get("reason", ""), str) or not isinstance(data.get("topic", ""), str):
+            raise ValueError("invalid participation reason/topic")
+        threshold = self.speak_threshold(state, now)
+        log.info(
+            "proactive eval conversation=%s score=%.2f threshold=%.2f continuation=%.2f answered=%s",
+            conversation_id,
+            score,
+            threshold,
+            continuation,
+            answered,
+        )
+        if score < threshold:
             reaction = str(data.get("reaction") or "").strip()
             return None, reaction if reaction in PROACTIVE_REACTIONS else "", answered
         reason, topic = (
@@ -351,7 +382,7 @@ class AutonomousService:
         )
         if not reason or not topic:
             raise ValueError("empty participation reason/topic")
-        if continuation:
+        if continuation >= score and continuation >= 0.5:
             reason = "群友正在延续与你的对话，请直接接续回答：" + reason
         return (reason, topic), "", answered
 
@@ -373,7 +404,7 @@ class AutonomousService:
     ) -> tuple[str, str] | None:
         status = await self.conversations.evaluation_status(conversation_id)
         now = time.time()
-        if now - status["last_attempt"] < 60:
+        if now - status["last_attempt"] < self.eval_interval_sec(state, status):
             return None
         rows, fresh = await self.fresh_activity(conversation_id, state, status["until_id"], now)
         if not fresh:
@@ -458,16 +489,12 @@ class AutonomousService:
     ) -> bool:
         if self.state_domain.is_weekend_rest(now):
             return False
-        cooling = self.cooling_down(state, now)
-        # During cooldown, only an outstanding proactive topic needs semantic acknowledgement.
-        if cooling and (state["last_proactive_answered"] or not state["last_proactive_topic"]):
+        if self.min_gap_remaining(state, now) > 0:
             return False
-        evaluation = await self.evaluate_proactive_speaking(
-            conversation_id, state, allow_reaction=not cooling
-        )
+        evaluation = await self.evaluate_proactive_speaking(conversation_id, state)
         if (
             evaluation is None
-            or self.cooling_down(state, now)
+            or self.min_gap_remaining(state, time.time()) > 0
             or self.runtime.chat_pending_messages.get(conversation_id)
         ):
             return False

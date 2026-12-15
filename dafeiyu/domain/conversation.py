@@ -39,22 +39,16 @@ class ConversationContext:
         self,
         now: float | None = None,
         *,
-        chat_type: str = "group",
         last_message_ts: float = 0.0,
     ) -> str:
         now = time.time() if now is None else now
         clock = self.state_domain.format_local_clock(now)
-        scene = (
-            "当前是一对一私聊，直接和对方自然聊天即可，不要称呼对方“群友”。"
-            if chat_type == "p2p"
-            else "当前是群聊。"
-        )
         gap = ""
         if last_message_ts > 0 and now - last_message_ts >= HISTORY_GAP_SEC:
             gap_text = self.state_domain.format_time_gap(now - last_message_ts)
             if gap_text:
                 gap = f"（上一条消息在{gap_text}）"
-        return f"【当前现场】{clock}{gap}；{scene}"
+        return f"【当前现场】{clock}{gap}；当前是群聊。"
 
     def _history_time_prefix(self, prev_ts: float, curr_ts: float, *, skipped: bool) -> str:
         if not curr_ts or curr_ts <= 0:
@@ -81,7 +75,6 @@ class ConversationContext:
         people: dict[str, str],
         sender_open_id: str = "",
         mentions=(),
-        chat_type: str = "group",
         quoted_context: str = "",
         time_prefix: str = "",
     ) -> str:
@@ -98,8 +91,6 @@ class ConversationContext:
         if quoted_context:
             text = f"{quoted_context}\n{text}"
         text = time_prefix + sender + text
-        if chat_type == "p2p" and not is_observer:
-            return self.config.user_wrap_p2p_template.format(user_text=text)
         speaker_label = f"群友 {speaker}" if speaker else "群友（名字未知）"
         if is_observer:
             return self.config.user_wrap_observer_template.format(
@@ -116,8 +107,6 @@ class ConversationContext:
         system_content: str,
         history: list[dict],
         people: dict[str, str],
-        *,
-        chat_type: str = "group",
     ) -> list[dict]:
         newest_first = range(len(history) - 1, -1, -1)
         direct = [
@@ -142,7 +131,6 @@ class ConversationContext:
                     people=people,
                     sender_open_id=item.get("sender_open_id", ""),
                     mentions=item.get("mentions", ()),
-                    chat_type=chat_type,
                 )
             elif item.get("source") == "dream":
                 text = "【梦境想象】" + text

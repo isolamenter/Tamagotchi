@@ -79,6 +79,7 @@ class ConversationDecision:
     memory_query: str = ""
     proactive_answered: bool = False
     need_memory: bool = True
+    need_web_search: bool = True
 
     def guidance(self) -> str:
         if not self.intent:

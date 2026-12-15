@@ -14,7 +14,7 @@ from dafeiyu.domain.consolidation import validate_result
 from dafeiyu.domain.conversation import ConversationContext
 from dafeiyu.domain.memory import MemoryDomain
 from dafeiyu.integrations.llm_client import LLMClient, _to_responses_input
-from tests.helpers import container, event, make_config
+from tests.helpers import container, event, make_config, participation_eval
 
 
 class RoleplayImprovementTests(unittest.IsolatedAsyncioTestCase):
@@ -122,17 +122,13 @@ class RoleplayImprovementTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("【时间：", messages[1]["content"])
         self.assertIn("【时间：", messages[2]["content"])
 
-    async def test_p2p_chat_uses_private_wrapping_and_notice(self):
-        p2p_cid = await self.c.conversation_repo.get_or_create_conversation("p2p-chat")
+    async def test_p2p_chat_is_ignored(self):
         ev = event("你好呀", chat_type="p2p", mention=False)
         ev["message"]["chat_id"] = "p2p-chat"
         await self.c.services.reply.handle_message_event(ev)
-        sent = self.c.llm.chat_calls[-1]
-        full = "\n".join(m["content"] for m in sent)
-        self.assertIn("一对一私聊", full)
-        self.assertIn("[私聊]", sent[-1]["content"])
-        self.assertNotIn("群友（名字未知）", sent[-1]["content"])
-        self.assertEqual(await self.c.system_repo.get_sys_cache(f"chat_type:{p2p_cid}"), "p2p")
+        self.assertIsNone(await self.c.conversation_repo.find_conversation("p2p-chat"))
+        self.assertEqual(self.c.llm.chat_calls, [])
+        self.assertEqual(self.c.feishu.calls, [])
 
     async def test_quoted_parent_message_is_injected_without_polluting_evidence(self):
         await self.c.message_repo.append_message(
@@ -252,13 +248,11 @@ class RoleplayImprovementTests(unittest.IsolatedAsyncioTestCase):
         )
         state = await self.c.conversation_repo.load_conversation_state(self.cid)
         self.c.llm.responses.append(
-            json.dumps(
-                {
-                    "should_speak": False,
-                    "reason": "点个掌声庆祝就够了",
-                    "topic": "上线评审通过",
-                    "reaction": "APPLAUSE",
-                }
+            participation_eval(
+                open_topic=0.3,
+                reason="点个掌声庆祝就够了",
+                topic="上线评审通过",
+                reaction="APPLAUSE",
             )
         )
         decision = await self.c.services.autonomous.evaluate_proactive_speaking(self.cid, state)

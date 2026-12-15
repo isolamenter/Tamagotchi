@@ -128,10 +128,13 @@ class DialogueReplayPipelineTests(unittest.IsolatedAsyncioTestCase):
                     llm.responses.append(
                         json.dumps(
                             {
-                                "should_speak": False,
+                                "continuation": 0.0,
+                                "bot_relevance": 0.0,
+                                "open_topic": 0.1,
+                                "other_directed": 0.0,
                                 "reason": "",
                                 "topic": "",
-                                "continuation": False,
+                                "reaction": "",
                                 "proactive_answered": False,
                             }
                         )

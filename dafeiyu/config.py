@@ -47,7 +47,6 @@ class AppConfig:
     user_wrap_template: str
     user_wrap_direct_template: str
     user_wrap_observer_template: str
-    user_wrap_p2p_template: str
     compress_prompt: str
     compress_user_line_template: str
     compress_assistant_line_template: str
@@ -89,14 +88,15 @@ class AppConfig:
     tick_interval_sec: int
     proactive_cooldown_sec: int
     unanswered_cooldown_sec: int
+    proactive_min_gap_sec: float
+    proactive_base_threshold: float
+    proactive_high_threshold: float
+    unanswered_eval_backoff_sec: float
     proactive_tz_offset_hours: float
     quiet_weekends: bool
     scheduled_events: tuple[dict, ...]
     scheduled_grace_sec: int
     proactive_min_new_msgs: int
-    event_interject_enabled: bool
-    event_interject_debounce_sec: float
-    proactive_reply_cooldown_sec: float
 
     card_enabled: bool
     card_image_timeout_sec: int
@@ -197,9 +197,6 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         user_wrap_template=prompts["user_wrap"]["template"],
         user_wrap_direct_template=prompts["user_wrap"]["direct_template"],
         user_wrap_observer_template=prompts["user_wrap"]["observer_template"],
-        user_wrap_p2p_template=prompts["user_wrap"].get(
-            "p2p_template", prompts["user_wrap"]["template"]
-        ),
         compress_prompt=prompts["compress"]["prompt"],
         compress_user_line_template=prompts["compress"]["user_line_template"],
         compress_assistant_line_template=prompts["compress"]["assistant_line_template"].replace(
@@ -253,19 +250,20 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         reply_reasoning_effort=str(llm_config.get("reply_reasoning_effort", "")).strip().lower(),
         decision_reasoning_effort=str(llm_config.get("decision_reasoning_effort", "")).strip().lower(),
         prompt_cache_retention=str(llm_config.get("prompt_cache_retention", "")).strip().lower(),
-        tick_interval_sec=int(autonomous_config.get("tick_interval_sec", 600)),
+        tick_interval_sec=int(autonomous_config.get("tick_interval_sec", 60)),
         proactive_cooldown_sec=int(autonomous_config.get("cooldown_sec", 600)),
         unanswered_cooldown_sec=int(autonomous_config.get("unanswered_cooldown_sec", 1800)),
+        proactive_min_gap_sec=float(autonomous_config.get("min_interject_gap_sec", 30.0)),
+        proactive_base_threshold=float(autonomous_config.get("base_threshold", 0.55)),
+        proactive_high_threshold=float(autonomous_config.get("high_threshold", 0.85)),
+        unanswered_eval_backoff_sec=float(
+            autonomous_config.get("unanswered_eval_backoff_sec", 300.0)
+        ),
         proactive_tz_offset_hours=float(autonomous_config.get("timezone_offset_hours", 8.0)),
         quiet_weekends=bool(autonomous_config.get("quiet_weekends", False)),
         scheduled_events=tuple(scheduled_events),
         scheduled_grace_sec=int(autonomous_config.get("scheduled_grace_sec", 3600)),
         proactive_min_new_msgs=int(autonomous_config.get("proactive_min_new_msgs", 1)),
-        event_interject_enabled=bool(autonomous_config.get("event_interject_enabled", True)),
-        event_interject_debounce_sec=float(
-            autonomous_config.get("event_interject_debounce_sec", 2.0)
-        ),
-        proactive_reply_cooldown_sec=float(autonomous_config.get("reply_cooldown_sec", 60.0)),
         card_enabled=bool(card_config.get("enabled", True)),
         card_image_timeout_sec=int(card_config.get("image_timeout_sec", 120)),
     )
@@ -296,8 +294,12 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         )
     ):
         raise ValueError("Intervals, limits and token budgets must be positive")
-    if config.reply_debounce_sec < 0 or config.event_interject_debounce_sec < 0:
-        raise ValueError("Debounce cannot be negative")
+    if config.reply_debounce_sec < 0 or config.proactive_min_gap_sec < 0:
+        raise ValueError("Debounce and interject gap cannot be negative")
+    if not (0.0 <= config.proactive_base_threshold <= config.proactive_high_threshold <= 1.0):
+        raise ValueError("autonomous thresholds must satisfy 0 <= base <= high <= 1")
+    if config.unanswered_eval_backoff_sec < 0:
+        raise ValueError("autonomous.unanswered_eval_backoff_sec cannot be negative")
     if not 0 < config.reply_timeout_sec <= 120:
         raise ValueError("llm.reply_timeout_sec must be in (0, 120]")
     if config.web_search_context_size not in {"low", "medium", "high"}:

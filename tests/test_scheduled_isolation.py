@@ -11,10 +11,10 @@ from unittest.mock import AsyncMock, patch
 
 from dafeiyu.domain.reply import GeneratedReply
 from dafeiyu.integrations.feishu_client import DeliveryRejected
-from tests.helpers import container, event
+from tests.helpers import container, event, participation_eval
 
-YES = '{"should_speak":true,"reason":"适合分享","topic":"这次的梦境"}'
-NO = '{"should_speak":false}'
+YES = participation_eval(open_topic=0.8, reason="适合分享", topic="这次的梦境")
+NO = participation_eval()
 DREAM = '{"reply_mode":"normal","reply":"梦到了白饭山","image_prompt":"白饭山"}'
 
 
@@ -59,7 +59,10 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["last_dream_date"], self.date)
         self.assertEqual(state["last_proactive_topic"], "梦境")
         self.assertFalse(state["last_proactive_answered"])
-        self.assertTrue(self.auto.cooling_down(state, self.now + 601))
+        self.assertGreater(
+            self.auto.speak_threshold(state, self.now + 601),
+            self.c.config.proactive_base_threshold,
+        )
         rows = await self.c.message_repo.recent_messages(self.cid, 10)
         self.assertEqual(rows[-1]["source"], "dream")
         self.assertEqual(

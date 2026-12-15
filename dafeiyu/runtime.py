@@ -19,11 +19,8 @@ class RuntimeState:
     observer_buffer: dict[int, list[dict]] = field(default_factory=dict)
     chat_pending_messages: dict[int, list[dict]] = field(default_factory=dict)
     background_tasks: set[asyncio.Task] = field(default_factory=set)
-    interject_tasks: dict[int, asyncio.Task] = field(default_factory=dict)
-    interject_deadlines: dict[int, float] = field(default_factory=dict)
     last_style_ids: dict[int, set[str]] = field(default_factory=dict)
     style_history: dict[int, deque[set[str]]] = field(default_factory=dict)
-    chat_types: dict[int, str] = field(default_factory=dict)
 
     def recent_style_ids(self, conversation_id: int) -> set[str]:
         history = self.style_history.get(conversation_id)

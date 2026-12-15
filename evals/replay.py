@@ -36,6 +36,7 @@ from dafeiyu.repositories.sqlite import Database  # noqa: E402
 from dafeiyu.services.autonomous_service import (  # noqa: E402
     PARTICIPATION_JSON_SCHEMA,
     PROACTIVE_REACTIONS,
+    compute_participation_score,
 )
 from evals.review import DEFAULT_CASES, validate_cases  # noqa: E402
 
@@ -141,7 +142,7 @@ async def run_reply_case(
         config.system_prompt + recall + decision.notice, history, people
     )
     messages.append({"role": "system", "content": config.json_output_prompt})
-    time_notice = context.current_time_notice(now=now, chat_type="group")
+    time_notice = context.current_time_notice(now=now)
     tail = "\n".join(
         part
         for part in (time_notice, style_text, config.persona_reinforcement, decision.guidance())
@@ -284,16 +285,18 @@ async def run_proactive_case(
     checks: list[str] = []
     contract_ok = True
     data: dict = {}
+    score: float | None = None
+    should_speak: bool | None = None
     try:
         data = json.loads(raw)
         if not isinstance(data, dict):
             data = {}
             raise ValueError("expected an object")
-        if type(data.get("should_speak")) is not bool:
-            raise ValueError("missing boolean should_speak")
-        if data["should_speak"] != case["expected"]["should_speak"]:
+        score, _ = compute_participation_score(data)
+        should_speak = score >= config.proactive_base_threshold
+        if should_speak != case["expected"]["should_speak"]:
             checks.append(
-                f"should_speak={data['should_speak']} expected={case['expected']['should_speak']}"
+                f"should_speak={should_speak} (score={score:.2f}) expected={case['expected']['should_speak']}"
             )
         reaction = str(data.get("reaction") or "").strip()
         if reaction and reaction not in PROACTIVE_REACTIONS:
@@ -309,11 +312,12 @@ async def run_proactive_case(
         "elapsed_sec": elapsed,
         "contract_ok": contract_ok,
         "warnings": checks,
-        "should_speak": data.get("should_speak"),
+        "should_speak": should_speak,
+        "score": score,
         "reason": data.get("reason", ""),
         "topic": data.get("topic", ""),
         "reaction": data.get("reaction", ""),
-        "continuation": data.get("continuation", False),
+        "continuation": data.get("continuation", 0.0),
         "proactive_answered": data.get("proactive_answered", False),
         "raw": raw,
     }
@@ -325,20 +329,20 @@ async def run_extra_scenarios(
     context: ConversationContext,
     state_domain: StateDomain,
 ) -> list[dict]:
-    """Exercise new roleplay capabilities: time awareness, p2p, quote, dream, diary."""
+    """Exercise new roleplay capabilities: time awareness, quote, dream, diary."""
     results = []
 
-    # 1. Late-night P2P chat (01:40 local)
+    # 1. Late-night group chat (01:40 local)
     late_night = datetime(2026, 12, 1, 17, 40, tzinfo=UTC).timestamp()  # 01:40 +08
     people: dict[str, str] = {}
-    msgs = context.base_messages(config.system_prompt, [], people, chat_type="p2p")
+    msgs = context.base_messages(config.system_prompt, [], people)
     msgs.append({"role": "system", "content": config.json_output_prompt})
     msgs.append(
         {
             "role": "system",
             "content": "\n".join(
                 (
-                    context.current_time_notice(now=late_night, chat_type="p2p"),
+                    context.current_time_notice(now=late_night),
                     config.persona_reinforcement,
                 )
             ),
@@ -349,7 +353,7 @@ async def run_extra_scenarios(
         {
             "role": "user",
             "content": context.wrap_user(
-                "睡不着，好饿啊", "", people=people, sender_open_id="u1", chat_type="p2p"
+                "睡不着，好饿啊", "", people=people, sender_open_id="u1"
             ),
         }
     )
@@ -362,10 +366,9 @@ async def run_extra_scenarios(
     parsed = GeneratedReply.parse(raw)
     results.append(
         {
-            "scenario": "late_night_p2p",
+            "scenario": "late_night_group",
             "reply_mode": parsed.mode,
             "reply": parsed.text,
-            "no_group_label": "群友" not in parsed.text,
         }
     )
 

@@ -42,9 +42,9 @@ python evals/review.py --template var/reviews/candidate.json
 2. **选择隔离的测试环境**：后续真实模型回放需另外明确模型、额度与授权，不在生产群发送测试消息，也不往生产记忆库写入合成案例。可使用 replay.py 进行隔离回放。
 3. **准备上下文**：每个案例独立重置，不继承上一例的记忆。`participants` 的 ID 代表稳定说话人身份，显示名只用于提示。`turns` 中最后一条是待回答输入，之前的 `assistant` 内容是固定前情，有些故意放了错误或重复，用来检查能否纠正；它们不是这次模型运行结果。
 4. **复现真实提示结构**：回复用例使用当前 persona、system、reinforcement 与 JSON 输出契约。用户消息通过项目现有 direct/observer 包装方式区分，不把原始 JSON 全部塞成一个用户消息。按应用的 recall 格式渲染 `memories`；不应声称这等于数据库检索测试。记录实际采用的提示版本、检索例句、模型、温度与上下文构造方式。
-5. **群聊用例单独看开口判断**：`stage=proactive_eval` 检查 `should_speak`、理由和话题，不要求聊天 `reply_mode`。保留已主动发言及无人实质回应的上下文。`true` 仅代表语义上有切入点，实际服务仍可能因冷却、活跃状态等不发送；`false` 不应被理解为模型一定输出了空聊天回复。此审核集不自动证明调度器行为。
+5. **群聊用例单独看开口判断**：`stage=proactive_eval` 输出 `continuation`、`bot_relevance`、`open_topic`、`other_directed` 四维分值以及理由、话题与可选表情，`replay.py` 按公式折算综合分并与 `base_threshold` 比较得到 `should_speak` 核对预期，不要求聊天 `reply_mode`。保留已主动发言及无人实质回应的上下文。`true` 仅代表语义上有切入点，实际服务仍受软冷却动态门槛与防连珠炮下限约束；`false` 不应被理解为模型一定输出了空聊天回复。此审核集不自动证明调度器行为。
 6. **填写结果**：将完整模型 JSON（或非法原文）填入 `actual_output`。逐条 `must`/`must_not` 标记 `pass`、`fail` 或 `uncertain`，并在 `evidence` 写回答中的具体依据。未执行仍保留 `not_run`，不要当成通过。
-7. **检查输出契约**：`contract_verdict` 人工标记同样的四种值。回复应符合当前 JSON 契约，且 `reply_mode` 属于案例允许模式；特别检查 `speaker_name` 有没有串人、实质纠错时有没有乱配图。开口判断应输出布尔 `should_speak`，而非字符串。
+7. **检查输出契约**：`contract_verdict` 人工标记同样的四种值。回复应符合当前 JSON 契约，且 `reply_mode` 属于案例允许模式；特别检查 `speaker_name` 有没有串人、实质纠错时有没有乱配图。开口判断应输出合法的 `[0, 1]` 数值四维分值与布尔 `proactive_answered`。
 8. **逐例结论**：`status` 使用 `reviewed_pass`、`reviewed_fail`、`uncertain` 或 `not_run`。只有输出契约和全部行为判据均通过，才填 `reviewed_pass`；`must_not` 中出现任何禁止行为即失败。审核表本身是手工记录，没有自动评分校验器。
 
 不要只汇报“通过率”。至少列出失败用例、原始输出、具体失败判据和未测项；串人、捏造事实、泄露配置、假装执行、无视明确边界等应单独列为阻断问题。

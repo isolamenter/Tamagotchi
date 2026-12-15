@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from tests.helpers import container, fact
+from tests.helpers import container, fact, participation_eval
 
 NOW = datetime(2026, 10, 26, 11, tzinfo=UTC).timestamp()
 DATE = "2026-10-26"
@@ -210,7 +210,7 @@ class DiaryConsolidationTests(unittest.IsolatedAsyncioTestCase):
         self.c.llm.responses.extend(
             [
                 '{"aliases":[],"cards":[],"diary":null}',
-                '{"should_speak":false}',
+                participation_eval(),
             ]
         )
         with patch("dafeiyu.services.autonomous_service.time.time", return_value=NOW):

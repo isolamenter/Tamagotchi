@@ -17,7 +17,7 @@ identity_resolve_timeout_sec = 8
 [reply]
 # 连续 @ 消息合并窗口（秒）。在该窗口内到达的同一群连续 @ 消息会合并处理，不漏答。
 debounce_sec = 1.5
-# 私聊/@ 消息开始生成时加上的飞书表情回应（emoji_type），回复完成或失败后移除；留空关闭。
+# @ 消息开始生成时加上的飞书表情回应（emoji_type），回复完成或失败后移除；留空关闭。
 processing_reaction = "Typing"
 
 [meme]
@@ -65,12 +65,19 @@ embedding_batch_size = 50
 init_timeout_sec = 30
 
 [autonomous]
-# 心跳间隔（秒）
-tick_interval_sec = 600
-# 主动发言基础冷却（秒）——缩短为 10 分钟（600 秒）
+# 心跳间隔（秒）——主动插话统一按 tick 判定，无新消息不调模型
+tick_interval_sec = 60
+# 软冷却回落窗口（秒）——刚说过话时门槛抬高，10 分钟内线性回落到常规门槛
 cooldown_sec = 600
-# 若前次主动发言无人响应，冷静期延长为 30 分钟（1800 秒）
+# 若前次主动发言无人响应，软冷却回落窗口拉长到 30 分钟（1800 秒）
 unanswered_cooldown_sec = 1800
+# 任意回复或主动发言后的防连珠炮硬下限（秒）
+min_interject_gap_sec = 30.0
+# 常规开口门槛（0~1）与刚说完话时的最高门槛（0~1，仅高分续接可连续接话）
+base_threshold = 0.55
+high_threshold = 0.85
+# 前次主动发言无人响应且评估仍无回应时的退避间隔（秒），减少空耗
+unanswered_eval_backoff_sec = 300.0
 # 本地时区偏移（默认上海 +8）
 timezone_offset_hours = 8.0
 # 周末静默（用于控制主动事件是否在周末发送）
@@ -83,11 +90,6 @@ scheduled_generation_timeout_sec = 90
 proactive_min_new_msgs = 1
 # 对外发言只考虑仍在进行的讨论，不把维护心跳长度当活跃证据。
 fresh_activity_sec = 180
-# 事件驱动主动插嘴开关与尾沿防抖（群友连续发几句时等说完再判断）
-event_interject_enabled = true
-event_interject_debounce_sec = 5.0
-# 直接回复（@ 对话）后的主动插嘴冷静期（秒）——防连珠炮，1分钟后群友热聊即可正常接梗
-reply_cooldown_sec = 60.0
 
 [card]
 # 卡片展示总开关（用于梦境配图与日记等富文本展示）

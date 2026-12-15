@@ -429,6 +429,7 @@ class IdentityRepository:
                             "reply_mode": {"type": "string", "enum": sorted(REPLY_MODES)},
                             "need_memory": {"type": "boolean"},
                             "memory_query": {"type": "string"},
+                            "need_web_search": {"type": "boolean"},
                             "proactive_answered": {"type": "boolean"},
                         },
                         "required": [
@@ -438,6 +439,7 @@ class IdentityRepository:
                             "reply_mode",
                             "need_memory",
                             "memory_query",
+                            "need_web_search",
                             "proactive_answered",
                         ],
                     },
@@ -452,6 +454,7 @@ class IdentityRepository:
                 "reply_mode",
                 "need_memory",
                 "memory_query",
+                "need_web_search",
                 "proactive_answered",
             }:
                 raise ValueError("invalid routing result")
@@ -459,6 +462,7 @@ class IdentityRepository:
             if (
                 type(data["ambiguous"]) is not bool
                 or type(data["need_memory"]) is not bool
+                or type(data["need_web_search"]) is not bool
                 or not isinstance(ids, list)
                 or len(ids) > 6
                 or any(not isinstance(oid, str) or oid not in candidates for oid in ids)
@@ -484,6 +488,7 @@ class IdentityRepository:
                 "" if not need_memory else data["memory_query"].strip(),
                 bool(pending_topic and data["proactive_answered"]),
                 need_memory=need_memory,
+                need_web_search=data["need_web_search"],
             )
         except Exception as exc:
             log.info(

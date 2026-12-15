@@ -63,6 +63,7 @@ def dialogue_decision(
     query="",
     answered=False,
     need_memory=True,
+    need_web_search=False,
 ):
     return json.dumps(
         dict(
@@ -72,6 +73,33 @@ def dialogue_decision(
             reply_mode=mode,
             need_memory=need_memory,
             memory_query=query,
+            need_web_search=need_web_search,
+            proactive_answered=answered,
+        ),
+        ensure_ascii=False,
+    )
+
+
+def participation_eval(
+    *,
+    continuation=0.0,
+    bot_relevance=0.0,
+    open_topic=0.0,
+    other_directed=0.0,
+    reason="",
+    topic="",
+    reaction="",
+    answered=False,
+):
+    return json.dumps(
+        dict(
+            continuation=continuation,
+            bot_relevance=bot_relevance,
+            open_topic=open_topic,
+            other_directed=other_directed,
+            reason=reason,
+            topic=topic,
+            reaction=reaction,
             proactive_answered=answered,
         ),
         ensure_ascii=False,
@@ -221,8 +249,6 @@ def container(db_path):
     config = replace(
         make_config(db_path),
         reply_debounce_sec=0,
-        event_interject_debounce_sec=0,
-        event_interject_enabled=False,
     )
     llm, feishu = FakeLLM(), FakeFeishu()
     with (

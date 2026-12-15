@@ -20,7 +20,6 @@ MEMBER_NAMES_TIMEOUT_SEC = 0.5
 class IncomingMessage:
     message_id: str
     chat_id: str
-    chat_type: str
     sender_open_id: str
     sender_name: str
     text: str
@@ -45,13 +44,12 @@ class IncomingService:
     ):
         self.context, self.system, self.feishu, self.llm = context, system, feishu, llm
 
-    async def display_name(self, chat_id: str, chat_type: str, open_id: str) -> str:
+    async def display_name(self, chat_id: str, open_id: str) -> str:
         """Feishu group display name for presentation only; "" when unavailable.
 
-        Cached per chat, never written as an alias or personal fact. p2p chats are not
-        looked up: the member-list API is documented for groups, and "你" suffices there.
+        Cached per chat, never written as an alias or personal fact.
         """
-        if not open_id or chat_type == "p2p":
+        if not open_id:
             return ""
         key = f"chat_member_names:{chat_id}"
         cached = await self.system.get_sys_cache(key)
@@ -88,8 +86,9 @@ class IncomingService:
         message_id, chat_id = message.get("message_id"), message.get("chat_id")
         if not message_id or not chat_id:
             return None
+        if message.get("chat_type") == "p2p":
+            return None
         mentions = [m for m in (message.get("mentions") or []) if isinstance(m, dict)]
-        chat_type = message.get("chat_type") or "group"
         bot_id = ""
         if mentions:
             try:
@@ -98,13 +97,11 @@ class IncomingService:
                 logging.getLogger("dafeiyu").warning(
                     "bot identity unavailable: %s", type(exc).__name__
                 )
-        direct = (
-            chat_type == "p2p"
-            or bool(bot_id)
-            and any((m.get("id") or {}).get("open_id") == bot_id for m in mentions)
+        direct = bool(bot_id) and any(
+            (m.get("id") or {}).get("open_id") == bot_id for m in mentions
         )
         sender_id = ((event.get("sender") or {}).get("sender_id") or {}).get("open_id") or ""
-        sender_name = await self.display_name(chat_id, chat_type, sender_id)
+        sender_name = await self.display_name(chat_id, sender_id)
         try:
             data = json.loads(message.get("content") or "{}")
         except (TypeError, json.JSONDecodeError):
@@ -178,7 +175,6 @@ class IncomingService:
         return IncomingMessage(
             message_id,
             chat_id,
-            chat_type,
             sender_id,
             sender_name,
             text,
