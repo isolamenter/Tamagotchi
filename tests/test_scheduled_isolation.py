@@ -452,6 +452,8 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
         self.assertFalse(self.scheduled.dream_limit.locked())
         self.auto.prepare_reply = original
+        # Only the intentionally blocked attempt needs the artificial 10 ms deadline.
+        self.scheduled.config = self.c.config
         self.now += 65
         self.c.llm.responses.append(DREAM)
         self.assertTrue(await self.auto.maybe_interject(self.cid, "chat-fixture"))

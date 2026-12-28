@@ -23,7 +23,7 @@ class MemoryCompressionTests(unittest.IsolatedAsyncioTestCase):
         self.cid = await self.c.conversation_repo.get_or_create_conversation("memory-review")
         self.service = self.c.services.memory
         self.service.config = replace(self.c.config, buffer_keep=2)
-        self.c.llm.embed_text = AsyncMock(return_value=[1.0, 0.0, 0.0])
+        self.c.llm.embed_texts = AsyncMock(wraps=self.c.llm.embed_texts)
         self.ids = []
         for text in ["早", "早啊", "哈哈", "今天准备做什么", "先吃饭"]:
             self.ids.append(await self.c.message_repo.append_message(self.cid, "user", text))
@@ -143,7 +143,7 @@ class MemoryCompressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(attempted, 0)
         self.assertEqual([row["id"] for row in pending], self.ids[3:])
         self.assertEqual(await self.c.memory_repo.recent_cards(self.cid, 10), [])
-        self.c.llm.embed_text.assert_not_called()
+        self.c.llm.embed_texts.assert_not_called()
         # Advancing the prompt window must not delete the persisted transcript.
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
         self.assertEqual(len(rows), 5)
@@ -180,6 +180,7 @@ class MemoryCompressionTests(unittest.IsolatedAsyncioTestCase):
             max_tokens=self.service.config.compress_max_tokens,
             temperature=0.4,
             response_schema=MEMORY_COMPRESS_JSON_SCHEMA,
+            prompt_cache_key=f"dafeiyu:compress:{self.cid}",
         )
         self.assertEqual(create.await_args.kwargs, decision_request)
 
@@ -244,14 +245,16 @@ class MemoryCompressionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_nonempty_success_saves_cards_and_schedules_embeddings(self):
         await self.compress(json.dumps({"cards": [{"what": "likes tea", "kind": "reality"}]}))
-        await asyncio.sleep(0)
+        await asyncio.gather(*self.c.runtime.background_tasks)
+        self.assertEqual((await self.c.memory_repo.embedding_status())["ready"], 1)
         until, failures, _, pending = await self.state()
         self.assertEqual((until, failures), (self.ids[2], 0))
         self.assertEqual(len(pending), 2)
         self.assertEqual(
             (await self.c.memory_repo.recent_cards(self.cid, 10))[0]["what"], "likes tea"
         )
-        self.c.llm.embed_text.assert_awaited_once()
+        self.c.llm.embed_texts.assert_awaited_once()
+        self.assertIn("likes tea", self.c.llm.embed_texts.await_args.args[0][0])
 
     async def test_empty_acknowledgement_is_scoped_to_one_conversation(self):
         other = await self.c.conversation_repo.get_or_create_conversation("other")

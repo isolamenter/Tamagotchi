@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -28,19 +29,20 @@ class ObserverService:
         self.conversation_repo = conversation_repo
 
     async def flush_observer_buffer(self, conversation_id: int) -> int:
-        items = self.runtime.observer_buffer.pop(conversation_id, None)
-        if not items:
-            return 0
-        try:
-            await self.message_repo.append_observer_batch(conversation_id, items)
-        except Exception:
-            log.exception(
-                "flush observer batch failed for conversation %d; re-buffering %d msgs",
-                conversation_id,
-                len(items),
-            )
-            self.runtime.observer_buffer.setdefault(conversation_id, [])[:0] = items
-            return 0
+        async with self.runtime.observer_locks.setdefault(conversation_id, asyncio.Lock()):
+            items = self.runtime.observer_buffer.pop(conversation_id, None)
+            if not items:
+                return 0
+            try:
+                await self.message_repo.append_observer_batch(conversation_id, items)
+            except Exception:
+                log.exception(
+                    "flush observer batch failed for conversation %d; re-buffering %d msgs",
+                    conversation_id,
+                    len(items),
+                )
+                self.runtime.observer_buffer.setdefault(conversation_id, [])[:0] = items
+                return 0
         log.info(
             "conversation %d flushed %d buffered observer msgs",
             conversation_id,

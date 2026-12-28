@@ -129,8 +129,8 @@ class ConversationContext:
         priority = direct + [i for i in newest_first if i not in direct]
         selected_indices: list[int] = []
         remaining = HISTORY_MAX_CHARS
-        pre_formatted: dict[int, tuple[str, str]] = {}
-        for i in priority:
+
+        def render(i: int, labels: dict[str, str]) -> tuple[str, str]:
             item = history[i]
             text = item["content"]
             if len(text) > HISTORY_MESSAGE_MAX_CHARS:
@@ -140,7 +140,7 @@ class ConversationContext:
                     text,
                     sender_name=item.get("sender_name", ""),
                     is_observer=item.get("is_observer", False),
-                    people=people,
+                    people=labels,
                     sender_open_id=item.get("sender_open_id", ""),
                     mentions=item.get("mentions", ()),
                 )
@@ -148,17 +148,31 @@ class ConversationContext:
                 text = "【梦境想象】" + text
             elif item.get("source") == "diary":
                 text = "【当日日记】" + text
+            return item["role"], text
+
+        # Reserve space in priority order without assigning permanent speaker IDs.
+        estimates = people.copy()
+        for i in priority:
+            _, text = render(i, estimates)
             if len(text) <= remaining:
-                pre_formatted[i] = (item["role"], text)
                 selected_indices.append(i)
                 remaining -= len(text)
             if len(selected_indices) == HISTORY_MAX_MESSAGES or not remaining:
                 break
+
+        # Reordering P9/P10 can change lengths. Drop the lowest priority item if needed.
+        while True:
+            labels = people.copy()
+            pre_formatted = {i: render(i, labels) for i in sorted(selected_indices)}
+            remaining = HISTORY_MAX_CHARS - sum(len(text) for _, text in pre_formatted.values())
+            if remaining >= 0:
+                people.update(labels)
+                break
+            selected_indices.pop()
         messages = [{"role": "system", "content": system_content}]
         prev_idx: int | None = None
         prev_ts = 0.0
-        for i in sorted(selected_indices):
-            role, text = pre_formatted[i]
+        for i, (role, text) in pre_formatted.items():
             curr_ts = float(history[i].get("ts") or 0.0)
             skipped = prev_idx is not None and i - prev_idx > 1
             time_prefix = self._history_time_prefix(prev_ts, curr_ts, skipped=skipped)

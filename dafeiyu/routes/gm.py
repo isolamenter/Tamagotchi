@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from dafeiyu import __version__
 from dafeiyu.domain.consolidation import DiaryNotReady
+from dafeiyu.domain.image import image_type
 
 log = logging.getLogger("dafeiyu")
 JOURNAL_LIMIT = 200
@@ -195,20 +196,6 @@ async def journal_image(
     return Response(content, media_type=image_type(content), headers={"Cache-Control": "no-store"})
 
 
-def image_type(content: bytes) -> str:
-    for magic, kind in (
-        (b"\x89PNG", "image/png"),
-        (b"\xff\xd8", "image/jpeg"),
-        (b"GIF8", "image/gif"),
-        (b"BM", "image/bmp"),
-    ):
-        if content.startswith(magic):
-            return kind
-    if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
-        return "image/webp"
-    return "application/octet-stream"
-
-
 @router.post("/text")
 async def send_text(req: Request, body: TextRequest):
     c = req.app.state.container
@@ -239,6 +226,8 @@ async def send_image(
     content = await file.read(10 * 1024 * 1024 + 1)
     if not content or len(content) > 10 * 1024 * 1024:
         raise HTTPException(422, "图片不能为空且不能超过 10 MB")
+    if image_type(content) != file.content_type:
+        raise HTTPException(422, "图片格式无法识别或与声明不符")
     async with c.runtime.chat_lock(conversation_id):
         await c.services.delivery.send_image(conversation_id, chat_id, content)
     return {"ok": True, "message": "图片已发送"}

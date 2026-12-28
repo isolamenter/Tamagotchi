@@ -167,7 +167,7 @@ class FakeLLM:
     async def embed_text(self, text, **kwargs):
         return [1.0, 0.0, 0.0]
 
-    async def describe_image(self, content):
+    async def caption_image(self, image_bytes, mime_type="image/png"):
         return "一个蓝色的玩具"
 
     async def generate_image(self, prompt):
@@ -235,7 +235,7 @@ class FakeFeishu:
 
     async def download_image(self, message_id, key):
         self.record("download", message_id, key)
-        return b"fixture-image"
+        return b"\x89PNG\r\n\x1a\nfixture"
 
     async def send_card(self, chat_id, card):
         self.record("card", chat_id, card)

@@ -20,7 +20,7 @@
 ## 关键数据流
 
 1. **直接回复**：`/feishu/webhook` 验 token、可选解密、事件去重 → 后台交由 `ReplyService` → `IncomingService` 忽略 `p2p` 私聊、识别群聊 `@` 并归一化文本/图片描述 → 分会话防抖合并与 `chat_lock` 串行落库 → 并行执行一次 `DECISION_MODEL` 统一决策（人物范围、意图、回复模式、记忆检索、联网搜索门控 `need_web_search`、主动话题回应）与风格检索 → 按需召回记忆 → `CHAT_MODEL` 生成文字（仅在 `web_search_enabled && need_web_search` 时挂搜索工具）→ `DeliveryService` 发飞书并记录 → 合格单条直接回复由 `DECISION_MODEL` 选图并审核。
-2. **旁听与按 tick 主动插话**：非 `@` 群消息只进入已建立会话的 `observer_buffer` → 批量落库 → `AutonomousService` 周期 tick（默认 60 秒，先检查定时内容）扫描有新鲜人类消息的会话 → 评估阶段不预召回向量记忆，由 `DECISION_MODEL` 对最近群聊输出四维分值 → 公式折算综合分并与软冷却动态门槛比较，通过后进入 `prepare_reply` 召回记忆并生成发言，未达门槛可发轻量表情回应。
+2. **旁听与按 tick 主动插话**：非 `@` 群消息只进入已建立会话的 `observer_buffer` → 单进程内按会话串行取批和写库，写入失败时将该批放回队首 → `AutonomousService` 周期 tick（默认 60 秒，先检查定时内容）扫描有新鲜人类消息的会话 → 评估阶段不预召回向量记忆，由 `DECISION_MODEL` 对最近群聊输出四维分值 → 公式折算综合分并与软冷却动态门槛比较，通过后进入 `prepare_reply` 并行召回记忆和风格示例，分别保留原始查询和带群聊历史的风格查询，再生成发言，未达门槛可发轻量表情回应。
 3. **双路记忆与定时日记/梦境**：较旧消息由 `DECISION_MODEL` 异步压缩为未归属上下文卡片；另一路每日 19:00 后先刷旁听缓冲，再按固定快照水位/长消息偏移用 `CHAT_MODEL` 同批产出身份别名、带主体/报告人/原文证据的个人卡片与当日日记草稿 → 整批校验后同事务提交 → 异步补建向量。定时梦境/日记由 `ScheduledService` 在配置窗口内独立准备并发布。
 4. **Web 管理**：浏览器携带 `X-GM-Token` 调用 `/gm/*` → 校验明确的 `conversation_id` → 查询 repository 或复用相同发送/主动服务。`/gm/journal` 只读展示已发送日记/梦境与当日未发草稿，配图通过飞书 `image_key` 实时读取，不在本地另存。
 

@@ -56,11 +56,23 @@ class MemoryService:
         self.llm = llm
         self.identities = None
 
-    async def embed_and_store(self, source_id: int, content: str) -> None:
-        vec = await self.llm.embed_text(content, purpose="retrieval_document")
-        if vec is None:
-            return
-        await self.memory_repo.store_embedding(source_id, content, vec)
+    def schedule_embeddings(self, inserted: list[tuple[int, dict]]) -> None:
+        if inserted:
+            self.runtime.spawn(self._embed_cards(inserted))
+
+    async def _embed_cards(self, inserted: list[tuple[int, dict]]) -> None:
+        size = max(1, self.config.style_retrieval["embedding_batch_size"])
+        for start in range(0, len(inserted), size):
+            batch = inserted[start : start + size]
+            texts = [self.memory_domain.format_card_for_embed(card) for _, card in batch]
+            vectors = await self.llm.embed_texts(texts, purpose="retrieval_document")
+            if not vectors or len(vectors) != len(batch):
+                log.warning("memory embedding batch unavailable count=%d", len(batch))
+                continue
+            await self.memory_repo.store_embeddings([
+                (mid, text, vector)
+                for (mid, _), text, vector in zip(batch, texts, vectors, strict=True)
+            ])
 
     async def recall_relevant_cards(
         self, conversation_id: int, query: str, k: int = 6, subject_ids=None
@@ -176,14 +188,7 @@ class MemoryService:
             inserted = await self.memory_repo.save_compressed_cards(
                 conversation_id, fallback, new_until_id
             )
-            if inserted:
-                for card_id, card in inserted:
-                    self.runtime.spawn(
-                        self.embed_and_store(
-                            card_id,
-                            self.memory_domain.format_card_for_embed(card),
-                        )
-                    )
+            self.schedule_embeddings(inserted)
         else:
             log.warning(
                 "memory compression failed for conversation %d. fail_count is now %d.",
@@ -278,6 +283,7 @@ class MemoryService:
                             temperature=0.4,
                             decision=True,
                             response_schema=MEMORY_COMPRESS_JSON_SCHEMA,
+                            prompt_cache_key=f"dafeiyu:compress:{conversation_id}",
                         ),
                         timeout=self.config.consolidation["timeout_sec"],
                     )
@@ -395,6 +401,4 @@ class MemoryService:
                 new_until_id,
             )
 
-            for card_id, card in inserted:
-                text = self.memory_domain.format_card_for_embed(card)
-                self.runtime.spawn(self.embed_and_store(card_id, text))
+            self.schedule_embeddings(inserted)

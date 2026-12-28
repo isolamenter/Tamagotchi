@@ -69,6 +69,7 @@ def _write_destination(
         # Persist the sentinel before the schema transaction too: an interrupted
         # schema script must not be mistaken for a pristine runtime database.
         new.execute("PRAGMA user_version = 300")
+        new.execute("PRAGMA journal_mode = WAL")
         new.executescript(schema.replace(version_line, "PRAGMA user_version = 300;"))
     report = {
         "schema_version": SCHEMA_VERSION,

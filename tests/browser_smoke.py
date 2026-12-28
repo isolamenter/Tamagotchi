@@ -84,6 +84,9 @@ async def main():
         dates = await page.locator("#journal-date option").all_inner_texts()
         await page.locator("#journal-date").select_option(dates[-1])
         await expect(page.locator("#journal")).to_contain_text("配图无法显示")
+        async with page.expect_request("**/gm/journal/image?*"):
+            await page.get_by_role("button", name="重新加载配图").click()
+        await expect(page.locator("#journal")).to_contain_text("配图无法显示")
         assert not posts, posts
         page.remove_listener("request", record_write)
 

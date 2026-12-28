@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -10,6 +11,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
 from dafeiyu.config import AppConfig
+from dafeiyu.domain.image import image_type
 from dafeiyu.repositories.system_repo import SystemRepository
 from dafeiyu.runtime import RuntimeState
 
@@ -33,6 +35,7 @@ class FeishuClient:
         self.config = config
         self.system_repo = system_repo
         self.runtime = runtime
+        self._bot_lock = asyncio.Lock()
         self.http = httpx.AsyncClient(timeout=30.0)
 
     async def close(self) -> None:
@@ -40,7 +43,9 @@ class FeishuClient:
 
     def decrypt(self, encrypt_str: str) -> str:
         key = hashlib.sha256(self.config.feishu_encrypt_key.encode("utf-8")).digest()
-        data = base64.b64decode(encrypt_str)
+        data = base64.b64decode(encrypt_str, validate=True)
+        if len(data) < 32 or len(data) % 16:
+            raise ValueError("Invalid encrypted event length")
         iv, ct = data[:16], data[16:]
         cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
         decryptor = cipher.decryptor()
@@ -74,23 +79,20 @@ class FeishuClient:
             return token
 
     async def get_bot_open_id(self) -> str:
-        cached = await self.system_repo.get_sys_cache("bot_open_id")
-        if cached:
-            return cached
-        token = await self.get_tenant_access_token()
-        resp = await self.http.get(
-            f"{self.config.feishu_base}/bot/v3/info",
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        data = resp.json()
-        if data.get("code") != 0:
-            raise RuntimeError("Feishu bot info request failed")
-        open_id = ((data.get("bot") or {}).get("open_id") or "").strip()
-        if not open_id:
-            raise RuntimeError("Feishu bot info missing open_id")
-        await self.system_repo.set_sys_cache("bot_open_id", open_id)
-        log.info("bot open_id resolved: %s", open_id)
-        return open_id
+        async with self._bot_lock:
+            cached = await self.system_repo.get_sys_cache("bot_open_id")
+            if cached:
+                return cached
+            data = await self._authed_request(
+                "GET", f"{self.config.feishu_base}/bot/v3/info", label="bot info"
+            )
+            if not isinstance(data, dict) or data.get("code") != 0:
+                raise RuntimeError("Feishu bot info request failed")
+            open_id = ((data.get("bot") or {}).get("open_id") or "").strip()
+            if not open_id:
+                raise RuntimeError("Feishu bot info missing open_id")
+            await self.system_repo.set_sys_cache("bot_open_id", open_id)
+            return open_id
 
     async def _authed_request(
         self,
@@ -125,6 +127,8 @@ class FeishuClient:
                 )
                 await self.system_repo.delete_sys_cache("tenant_access_token")
                 continue
+            if resp.is_error and isinstance(data, dict) and data.get("code") == 0:
+                return None
             return data
         return data
 
@@ -305,12 +309,14 @@ class FeishuClient:
         return None
 
     async def upload_image(self, image_bytes: bytes) -> str | None:
+        mime = image_type(image_bytes)
+        extension = mime.split("/")[-1] if mime.startswith("image/") else "bin"
         data = await self._authed_request(
             "POST",
             f"{self.config.feishu_base}/im/v1/images",
             label="upload image",
             data={"image_type": "message"},
-            files={"image": ("dafeiyu.png", image_bytes, "image/png")},
+            files={"image": (f"dafeiyu.{extension}", image_bytes, mime)},
         )
         if not data or data.get("code") != 0:
             log.error(

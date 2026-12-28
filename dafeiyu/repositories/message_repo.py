@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import uuid
 
 from dafeiyu.repositories.sqlite import Database
 
@@ -221,6 +222,19 @@ class MessageRepository:
 
     async def set_meme_tag(self, message_id: int, tag: str) -> None:
         await asyncio.to_thread(self._set_meme_tag, message_id, tag)
+
+    async def record_published_card(
+        self, conversation_id: int, message_id: str, text: str, image_key: str
+    ) -> None:
+        def write():
+            with self.db.connect() as conn:
+                conn.execute(
+                    "INSERT INTO published_cards(card_id,conversation_id,message_id,content,image_key,created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, conversation_id, message_id, text, image_key, time.time()),
+                )
+
+        await asyncio.to_thread(write)
 
     def _published_journal(self, conversation_id: int, limit: int) -> list[dict]:
         with self.db.connect() as conn:

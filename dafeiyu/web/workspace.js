@@ -406,11 +406,20 @@ async function showJournalImage(box) {
   const cardId = box.dataset.card;
   if (!state.journalImages.has(cardId))
     state.journalImages.set(cardId, fetchJournalImage(state.selected, cardId));
-  const result = await state.journalImages.get(cardId);
+  const request = state.journalImages.get(cardId);
+  const result = await request;
   if (!box.isConnected) return;
   box.innerHTML = result.url
     ? `<img src="${result.url}" alt="梦境配图">`
-    : `配图无法显示：${esc(result.error)}（只保存了飞书图片标识）`;
+    : `配图无法显示：${esc(result.error)}（只保存了飞书图片标识） <button type="button">重新加载配图</button>`;
+  if (!result.url) {
+    box.querySelector("button").onclick = () => {
+      if (state.journalImages.get(cardId) === request)
+        state.journalImages.delete(cardId);
+      box.textContent = "正在读取配图…";
+      showJournalImage(box);
+    };
+  }
 }
 async function loadJournal(id) {
   const generation = state.generation;

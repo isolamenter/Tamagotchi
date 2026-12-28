@@ -146,14 +146,16 @@ class AutonomousService:
     ) -> tuple[GeneratedReply, frozenset[str]]:
         history, _ = await self.conversations.load_conversation_context(conversation_id)
         people: dict[str, str] = {}
-        recall = await self.memory.build_recall_block(
-            conversation_id, query=query, subject_ids=subject_ids, people=people
-        )
-        examples, ids = await self.style.render_examples_block(
-            query,
-            scope="proactive",
-            history=history,
-            exclude_ids=self.runtime.recent_style_ids(conversation_id),
+        recall, (examples, ids) = await asyncio.gather(
+            self.memory.build_recall_block(
+                conversation_id, query=query, subject_ids=subject_ids, people=people
+            ),
+            self.style.render_examples_block(
+                query,
+                scope="proactive",
+                history=history,
+                exclude_ids=self.runtime.recent_style_ids(conversation_id),
+            ),
         )
         static_parts = [self.config.system_prompt]
         if include_visual_spec:
@@ -326,6 +328,7 @@ class AutonomousService:
                 decision=True,
                 temperature=0.0,
                 response_schema=PARTICIPATION_JSON_SCHEMA,
+                prompt_cache_key="dafeiyu:participation",
             )
         )
         if not isinstance(data, dict):
@@ -525,7 +528,7 @@ class AutonomousService:
     async def tick_all_conversations(self) -> None:
         await self.system.clean_old_events()
         await self.observer.flush_all()
-        for row in await self.conversations.load_all_conversations():
+        for row in await self.conversations.tick_targets():
             try:
                 cid = row["id"]
                 task = self.consolidation_tasks.get(cid)

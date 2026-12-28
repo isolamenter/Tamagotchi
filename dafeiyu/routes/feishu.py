@@ -9,13 +9,19 @@ from fastapi.responses import JSONResponse
 
 log = logging.getLogger("dafeiyu")
 router = APIRouter()
+MAX_WEBHOOK_BYTES = 10 * 1024 * 1024
 
 
 @router.post("/feishu/webhook")
 async def feishu_webhook(req: Request, background: BackgroundTasks):
     container = req.app.state.container
     try:
-        raw = await req.json()
+        payload = bytearray()
+        async for chunk in req.stream():
+            if len(payload) + len(chunk) > MAX_WEBHOOK_BYTES:
+                return JSONResponse({"code": 413}, status_code=413)
+            payload.extend(chunk)
+        raw = json.loads(payload)
     except Exception:
         log.warning("malformed webhook body (not JSON)")
         return JSONResponse({"code": 400}, status_code=400)
@@ -35,17 +41,21 @@ async def feishu_webhook(req: Request, background: BackgroundTasks):
     else:
         body = raw
 
+    if not isinstance(body, dict):
+        return JSONResponse({"code": 400}, status_code=400)
     if body.get("type") == "url_verification":
-        if not hmac.compare_digest(
-            body.get("token") or "", container.config.feishu_verification_token
+        if not isinstance(body.get("token"), str) or not hmac.compare_digest(
+            body["token"].encode(), container.config.feishu_verification_token.encode()
         ):
             return JSONResponse({"code": 401}, status_code=401)
         return {"challenge": body.get("challenge")}
 
     header = body.get("header") or {}
+    if not isinstance(header, dict):
+        return JSONResponse({"code": 400}, status_code=400)
 
-    if not hmac.compare_digest(
-        header.get("token") or "", container.config.feishu_verification_token
+    if not isinstance(header.get("token"), str) or not hmac.compare_digest(
+        header["token"].encode(), container.config.feishu_verification_token.encode()
     ):
         log.warning("verification token mismatch")
         return JSONResponse({"code": 401}, status_code=401)

@@ -44,6 +44,7 @@ class RuntimeState:
     compress_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
     state_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
     chat_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
+    observer_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
     observer_buffer: dict[int, list[dict]] = field(default_factory=dict)
     chat_pending_messages: dict[int, list[dict]] = field(default_factory=dict)
     background_tasks: set[asyncio.Task] = field(default_factory=set)

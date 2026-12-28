@@ -57,26 +57,27 @@ class MemoryRepository:
 
         return await asyncio.to_thread(read)
 
-    def _store_embedding(self, memory_id: int, content: str, vec: list[float]) -> None:
-        with self.db.connect() as conn:
-            conn.execute(
-                "INSERT INTO memory_embeddings(memory_id,provider,model,dimension,content,vec,updated_at) "
-                "VALUES(?,?,?,?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET "
-                "provider=excluded.provider,model=excluded.model,dimension=excluded.dimension,"
-                "content=excluded.content,vec=excluded.vec,updated_at=excluded.updated_at",
-                (
-                    memory_id,
-                    self.config.llm_provider,
-                    self.config.embed_model,
-                    len(vec),
-                    content,
-                    self.memory_domain.vec_pack(vec),
-                    time.time(),
-                ),
-            )
+    async def store_embeddings(self, rows: list[tuple[int, str, list[float]]]) -> None:
+        def write():
+            with self.db.connect() as conn:
+                conn.executemany(
+                    "INSERT INTO memory_embeddings(memory_id,provider,model,dimension,content,vec,updated_at) "
+                    "SELECT id,?,?,?,?,?,? FROM memories WHERE id=? AND superseded_by IS NULL "
+                    "AND (expires_at IS NULL OR expires_at > unixepoch()) "
+                    "ON CONFLICT(memory_id) DO UPDATE SET "
+                    "provider=excluded.provider,model=excluded.model,dimension=excluded.dimension,"
+                    "content=excluded.content,vec=excluded.vec,updated_at=excluded.updated_at",
+                    [
+                        (self.config.llm_provider, self.config.embed_model, len(vec), content,
+                         self.memory_domain.vec_pack(vec), time.time(), mid)
+                        for mid, content, vec in rows
+                    ],
+                )
+
+        await asyncio.to_thread(write)
 
     async def store_embedding(self, memory_id: int, content: str, vec: list[float]) -> None:
-        await asyncio.to_thread(self._store_embedding, memory_id, content, vec)
+        await self.store_embeddings([(memory_id, content, vec)])
 
     async def prune_inactive_embeddings(self, conversation_id: int) -> int:
         """Delete derived embeddings for superseded or expired memories (keeps audit rows)."""
@@ -97,11 +98,12 @@ class MemoryRepository:
     async def embedding_status(self) -> dict:
         def read():
             with self.db.connect() as conn:
-                total = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-                ready = conn.execute(
-                    "SELECT COUNT(*) FROM memory_embeddings WHERE provider=? AND model=?",
+                total, ready = conn.execute(
+                    "SELECT COUNT(*), COUNT(e.memory_id) FROM memories m "
+                    "LEFT JOIN memory_embeddings e ON e.memory_id=m.id AND e.provider=? AND e.model=? "
+                    "WHERE m.superseded_by IS NULL AND (m.expires_at IS NULL OR m.expires_at > unixepoch())",
                     (self.config.llm_provider, self.config.embed_model),
-                ).fetchone()[0]
+                ).fetchone()
             return {"total": total, "ready": ready, "pending": total - ready}
 
         return await asyncio.to_thread(read)

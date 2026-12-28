@@ -356,7 +356,10 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         second = asyncio.create_task(
             self.c.services.reply.handle_message_event(event("@_bot 来吃饭", message_id="second"))
         )
-        await asyncio.sleep(0)
+        # Parsing and conversation lookup both yield before the second event is queued.
+        async with asyncio.timeout(5):
+            while not self.c.runtime.chat_pending_messages.get(self.cid):
+                await asyncio.sleep(0.001)
         release.set()
         await asyncio.wait_for(asyncio.gather(first, second), 5)
         await asyncio.gather(*self.c.runtime.background_tasks)

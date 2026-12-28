@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import io
 import json
 import logging
 import math
@@ -406,7 +408,9 @@ class LLMClient:
             )
         )
         try:
-            with (ROOT_DIR / "dafeiyu" / "web" / "character.png").open("rb") as reference:
+            path = ROOT_DIR / "dafeiyu" / "web" / "character.png"
+            with io.BytesIO(await asyncio.to_thread(path.read_bytes)) as reference:
+                reference.name = path.name
                 resp = await self.client.images.edit(
                     model=self.config.image_model,
                     image=reference,

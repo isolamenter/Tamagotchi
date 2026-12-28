@@ -172,17 +172,32 @@ class AppTests(unittest.TestCase):
             files={"file": ("fixture.txt", b"test", "text/plain")},
         )
         self.assertEqual(response.status_code, 422)
+        for content in (b"fake", b"GIF89a-mismatch"):
+            response = self.client.post(
+                "/gm/image",
+                headers=self.headers,
+                data={"conversation_id": self.cid},
+                files={"file": ("fake.png", content, "image/png")},
+            )
+            self.assertEqual(response.status_code, 422)
         response = self.client.post(
             "/gm/image",
             headers=self.headers,
             data={"conversation_id": self.cid},
-            files={"file": ("fixture.png", b"fixture-image", "image/png")},
+            files={"file": ("fixture.png", b"\x89PNG\r\n\x1a\nfixture", "image/png")},
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             asyncio.run(self.c.message_repo.recent_messages(self.cid, 20))[0]["source"],
             "manual",
         )
+
+    def test_webhook_bounds_and_invalid_header(self):
+        with patch("dafeiyu.routes.feishu.MAX_WEBHOOK_BYTES", 8):
+            result = self.client.post("/feishu/webhook", content=b"123456789")
+            self.assertEqual(result.status_code, 413)
+        for body, status in [({"header": [1]}, 400), ({"header": {"token": 42}}, 401)]:
+            self.assertEqual(self.client.post("/feishu/webhook", json=body).status_code, status)
 
     def test_webhook_verifies_challenge_and_deduplicates_messages(self):
         self.assertEqual(
@@ -302,11 +317,11 @@ class JournalTests(unittest.TestCase):
 
     def test_card_image_is_read_back_only_for_recorded_cards(self):
         url = f"/gm/journal/image?conversation_id={self.cid}&card_id="
-        self.c.feishu.uploaded_images["img-1"] = b"\x89PNG fixture"
+        self.c.feishu.uploaded_images["img-1"] = b"\x89PNG\r\n\x1a\nfixture"
         response = self.client.get(url + self.card_id("梦见白饭山"), headers=self.headers)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["content-type"], "image/png")
-        self.assertEqual(response.content, b"\x89PNG fixture")
+        self.assertEqual(response.content, b"\x89PNG\r\n\x1a\nfixture")
         self.c.feishu.uploaded_images.clear()
         response = self.client.get(url + self.card_id("梦见白饭山"), headers=self.headers)
         self.assertEqual(response.status_code, 502)

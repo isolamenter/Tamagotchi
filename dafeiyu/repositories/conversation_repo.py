@@ -132,8 +132,12 @@ class ConversationRepository:
 
         await asyncio.to_thread(write)
 
-    async def load_all_conversations(self) -> list[dict]:
-        return await self.get_gm_conversations()
+    async def tick_targets(self) -> list[dict]:
+        def read():
+            with self.db.connect() as conn:
+                return [dict(row) for row in conn.execute("SELECT id, chat_id FROM conversations ORDER BY id")]
+
+        return await asyncio.to_thread(read)
 
     async def resolve_conversation(
         self, conversation_id: int | None

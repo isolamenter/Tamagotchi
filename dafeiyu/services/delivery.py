@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-import uuid
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.meme import MEME_SELECTION_SCHEMA
@@ -41,15 +40,19 @@ class DeliveryService:
             key = self._image_keys.get(tag)
             if not key:
                 path = self.config.memes_dir / scene["image"]
-                if not path.is_file():
-                    return False
-                key = await self.feishu.upload_image(path.read_bytes())
+                key = await self.feishu.upload_image(await asyncio.to_thread(path.read_bytes))
                 if not key:
                     return False
                 self._image_keys[tag] = key
             if stale():
                 return False
-            await self.feishu.send_image(chat_id, key)
+            try:
+                await self.feishu.send_image(chat_id, key)
+            except Exception:
+                # Never resend an ambiguous delivery. Refresh on the next independent use.
+                if self._image_keys.get(tag) == key:
+                    self._image_keys.pop(tag)
+                raise
             return True
         except Exception as exc:
             log.warning("meme delivery failed: %s", type(exc).__name__)
@@ -64,6 +67,7 @@ class DeliveryService:
                     decision=True,
                     temperature=0,
                     response_schema=MEME_SELECTION_SCHEMA,
+                    prompt_cache_key="dafeiyu:meme",
                 ),
                 timeout=self.config.meme_review_timeout_sec,
             )
@@ -147,18 +151,9 @@ class DeliveryService:
             source_message_id = await self.feishu.send_card(
                 chat_id, {"config": {"wide_screen_mode": True}, "elements": elements}
             )
-            with self.conversations.db.connect() as conn:
-                conn.execute(
-                    "INSERT INTO published_cards VALUES(?,?,?,?,?,?)",
-                    (
-                        uuid.uuid4().hex,
-                        conversation_id,
-                        source_message_id,
-                        text,
-                        image_key,
-                        time.time(),
-                    ),
-                )
+            await self.messages.record_published_card(
+                conversation_id, source_message_id, text, image_key
+            )
         elif reply_to:
             source_message_id = await self.feishu.reply_text(reply_to, text)
         else:

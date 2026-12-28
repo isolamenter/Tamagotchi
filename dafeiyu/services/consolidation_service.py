@@ -241,10 +241,5 @@ class ConsolidationService:
                 )
                 await self.identities.fail(cid, type(exc).__name__)
                 return False
-            for card_id, card in inserted:
-                self.runtime.spawn(
-                    self.memory.embed_and_store(
-                        card_id, self.memory.memory_domain.format_card_for_embed(card)
-                    )
-                )
+            self.memory.schedule_embeddings(inserted)
             return True

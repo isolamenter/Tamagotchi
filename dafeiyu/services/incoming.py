@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 
 from dafeiyu.domain.conversation import ConversationContext
+from dafeiyu.domain.image import image_type
 from dafeiyu.integrations.feishu_client import FeishuClient
 from dafeiyu.integrations.llm_client import LLMClient
 from dafeiyu.repositories.system_repo import SystemRepository
@@ -73,7 +74,12 @@ class IncomingService:
     async def caption(self, message_id: str, key: str) -> str:
         try:
             image = await self.feishu.download_image(message_id, key) if key else None
-            caption = await self.llm.describe_image(image) if image else None
+            mime = image_type(image) if image else None
+            caption = (
+                await self.llm.caption_image(image, mime_type=mime)
+                if mime and mime.startswith("image/")
+                else None
+            )
         except Exception as exc:
             logging.getLogger("dafeiyu").warning(
                 "image caption unavailable: %s", type(exc).__name__

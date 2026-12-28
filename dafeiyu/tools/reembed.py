@@ -1,4 +1,4 @@
-"""Rebuild schema-2 memory vectors atomically, with model identity and snapshot checks."""
+"""Rebuild active schema-3 memory vectors atomically, with model identity and snapshot checks."""
 
 from __future__ import annotations
 
@@ -35,7 +35,10 @@ def load_cards(conn: sqlite3.Connection) -> list[dict]:
             "vibe": r["vibe"],
             "hooks": r["hooks"],
         }
-        for r in conn.execute("SELECT * FROM memories ORDER BY id")
+        for r in conn.execute(
+            "SELECT * FROM memories WHERE superseded_by IS NULL "
+            "AND (expires_at IS NULL OR expires_at > unixepoch()) ORDER BY id"
+        )
     ]
 
 

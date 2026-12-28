@@ -40,9 +40,11 @@ uv run --frozen python -m uvicorn dafeiyu.app:create_app --factory --env-file .e
 
 - `/healthz`：健康检查（仅代表进程存活，不检查飞书或模型可用性）。
 - `/web`：Web 管理工作台，所有 `/gm/*` 读写 API 均校验 `X-GM-Token`。
-- `/feishu/webhook`：飞书 `im.message.receive_v1` 回调入口。群聊称呼需 `im:chat.members:read`（或等价群信息读权限），处理中表情需 `im:message.reactions:write_only`；缺少时分别退回“名字未知”和无表情，不影响回复。工作台读取梦境配图使用 `GET /im/v1/images/:image_key`（仅读取本应用上传图片）。
+- `/feishu/webhook`：飞书 `im.message.receive_v1` 回调入口，请求体上限 10 MiB，超限返回 HTTP 413。群聊称呼需 `im:chat.members:read`（或等价群信息读权限），处理中表情需 `im:message.reactions:write_only`；缺少时分别退回“名字未知”和无表情，不影响回复。工作台读取梦境配图使用 `GET /im/v1/images/:image_key`（仅读取本应用上传图片）。
 
 配置由 [`dafeiyu/config.py`](dafeiyu/config.py) 加载，人设、提示词、运行参数与语料分别位于 [`config/`](config/) 下的 TOML 文件中（密钥不写入 TOML）。启动会自动初始化风格向量索引并开启后台周期循环。
+
+工作台上传图片时校验文件头与声明的图片类型是否一致。日记配图读取失败时可单独重新加载，不触发群聊发送。
 
 ## 核心行为概览
 
@@ -93,6 +95,8 @@ uv export --locked --no-emit-project --format requirements-txt --output-file req
 ```sh
 uv run --frozen python -m dafeiyu.tools.release --output var/dafeiyu-release.tar.gz
 ```
+
+离线迁移创建的目标库启用 WAL，已有 schema 3 库保持当前日志模式。
 
 旧库离线迁移（schema 1/2 → schema 3，写入新文件，保留旧库回退）与向量重建（调用真实模型并修改目标库）为独立维护操作，使用前先查看帮助与[迁移决策](docs/decisions/0002-grounded-identity-schema3.md)：
 
