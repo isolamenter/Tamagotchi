@@ -300,7 +300,7 @@ class ResponsesClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed.mode, "normal")
         self.assertEqual(parsed.text, "今天北京晴转多云，最高 12 度。")
 
-    async def test_non_json_logs_capped_preview(self):
+    async def test_non_json_logs_only_metadata(self):
         llm = self.make_client()
         llm.client = SimpleNamespace(
             responses=SimpleNamespace(create=AsyncMock(return_value=make_response("x" * 500)))
@@ -312,7 +312,7 @@ class ResponsesClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out, "x" * 500)
         logs = "\n".join(captured.output)
         self.assertIn("chars=500", logs)
-        self.assertNotIn("x" * 250, logs)
+        self.assertNotIn("x" * 5, logs)
 
 
 class EmbeddingBatchTests(unittest.IsolatedAsyncioTestCase):

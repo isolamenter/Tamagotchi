@@ -11,7 +11,6 @@ from openai import AsyncOpenAI
 from dafeiyu.config import ROOT_DIR, AppConfig
 
 log = logging.getLogger("dafeiyu")
-NON_JSON_PREVIEW_CHARS = 200
 _JSON_REPLY_MARKERS = ('"reply_mode"', '"reply"', '"meme_tag"', '"meme_evidence"')
 
 
@@ -307,14 +306,16 @@ class LLMClient:
         reasoning_tokens = (
             getattr(output_details, "reasoning_tokens", None) if output_details else None
         )
-        log.info(
+        logging.getLogger("dafeiyu.metrics").info(
             "openai response model=%s response_id=%s status=%s web_search=%s search_calls=%d "
-            "cached_tokens=%s reasoning_tokens=%s chars=%d",
+            "input_tokens=%s output_tokens=%s cached_tokens=%s reasoning_tokens=%s chars=%d",
             model_name,
             getattr(resp, "id", None),
             status,
             web_search,
             search_calls,
+            getattr(usage, "input_tokens", None),
+            getattr(usage, "output_tokens", None),
             cached_tokens,
             reasoning_tokens,
             len(raw_text),
@@ -343,18 +344,15 @@ class LLMClient:
                 log.info("openai web_search returned prose; accepting without retry")
                 return search_prose_fallback(raw_text)
             log.warning(
-                "openai non-json response model=%s status=%s chars=%d json_error=%r preview=%r",
+                "openai non-json response model=%s status=%s chars=%d json_error=%r",
                 model_name,
                 status,
                 len(raw_text),
                 json_error,
-                raw_text[:NON_JSON_PREVIEW_CHARS],
             )
         return content
 
-    async def caption_image(
-        self, image_bytes: bytes, mime_type: str = "image/png"
-    ) -> str | None:
+    async def caption_image(self, image_bytes: bytes, mime_type: str = "image/png") -> str | None:
         if not image_bytes:
             return None
         prompt = (

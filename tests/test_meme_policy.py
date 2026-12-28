@@ -141,7 +141,9 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         )
         text = kwargs.pop("text", example["reply"])
         options.update(kwargs)
-        return await self.c.services.delivery.send(self.cid, "chat-fixture", text, **options)
+        mid = await self.c.services.delivery.send(self.cid, "chat-fixture", text, **options)
+        await asyncio.gather(*self.c.runtime.background_tasks)
+        return mid
 
     async def test_every_enabled_scene_can_send_and_record_after_approval(self):
         for tag, scene in self.c.config.meme_catalog.scenes.items():
@@ -273,6 +275,7 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
             meme_selection("hello", "你好"),
         ]
         await self.c.services.reply.handle_message_event(event("@_bot 你好"))
+        await asyncio.gather(*self.c.runtime.background_tasks)
         self.assertEqual(self.c.llm.chat_json.await_count, 3)
         payload = json.loads(self.c.llm.chat_json.call_args_list[2].args[0][1]["content"])
         self.assertEqual(payload["final_reply"], reply["reply"])
@@ -301,7 +304,28 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.llm.chat_json.await_count, 2)
         self.assertEqual(self.image_count(), 0)
 
-    async def test_concurrent_events_keep_existing_lock_and_allow_each_valid_reply(self):
+    async def test_new_message_during_review_discards_image(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def review(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return APPROVED
+
+        self.c.llm.chat_json.side_effect = review
+        await asyncio.wait_for(
+            self.c.services.delivery.send(
+                self.cid, "chat-fixture", "开饭！", mode="reaction", meme_user_text="来吃饭"
+            ),
+            2,
+        )
+        await asyncio.wait_for(entered.wait(), 2)
+        self.c.runtime.advance_dialogue(self.cid)
+        release.set()
+        await asyncio.gather(*self.c.runtime.background_tasks)
+        self.assertEqual(self.image_count(), 0)
+
+    async def test_concurrent_events_keep_both_texts_but_only_latest_meme(self):
         entered, release = asyncio.Event(), asyncio.Event()
         generated = 0
 
@@ -335,5 +359,6 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         release.set()
         await asyncio.wait_for(asyncio.gather(first, second), 5)
+        await asyncio.gather(*self.c.runtime.background_tasks)
         self.assertEqual(generated, 2)
-        self.assertEqual(self.image_count(), 2)
+        self.assertEqual(self.image_count(), 1)

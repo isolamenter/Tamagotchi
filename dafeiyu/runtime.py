@@ -10,6 +10,34 @@ from typing import Any
 STYLE_HISTORY_WINDOW = 6
 
 
+metrics = logging.getLogger("dafeiyu.metrics")
+
+
+@dataclass
+class InterjectionStats:
+    evaluated: int = 0
+    sent: int = 0
+    answered: int = 0
+    pending_ts: float | None = None
+
+    def record_answer(self, cid: int, ts: float) -> None:
+        if self.pending_ts == ts:
+            self.answered += 1
+            self.pending_ts = None
+            self.report(cid)
+
+    def report(self, cid: int) -> None:
+        metrics.info(
+            "interjections conversation=%d evaluated=%d sent=%d answered=%d send_rate=%.4f answer_rate=%.4f",
+            cid,
+            self.evaluated,
+            self.sent,
+            self.answered,
+            self.sent / max(self.evaluated, 1),
+            self.answered / max(self.sent, 1),
+        )
+
+
 @dataclass
 class RuntimeState:
     token_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -22,6 +50,24 @@ class RuntimeState:
     last_style_ids: dict[int, set[str]] = field(default_factory=dict)
     style_history: dict[int, deque[set[str]]] = field(default_factory=dict)
 
+    # Invalidate speculative work even if a direct reply finishes before the model returns.
+    dialogue_revision: dict[int, int] = field(default_factory=dict)
+    observer_revision: dict[int, int] = field(default_factory=dict)
+    interjections: dict[int, InterjectionStats] = field(default_factory=dict)
+    queued_at: dict[int, float] = field(default_factory=dict)
+
+    def stats(self, cid: int) -> InterjectionStats:
+        return self.interjections.setdefault(cid, InterjectionStats())
+
+    def advance_dialogue(self, cid: int) -> None:
+        self.dialogue_revision[cid] = self.dialogue_revision.get(cid, 0) + 1
+
+    def stale(self, cid: int, revision: int) -> bool:
+        return (
+            bool(self.chat_pending_messages.get(cid))
+            or self.dialogue_revision.get(cid, 0) != revision
+        )
+
     def recent_style_ids(self, conversation_id: int) -> set[str]:
         history = self.style_history.get(conversation_id)
         if history:
@@ -31,12 +77,12 @@ class RuntimeState:
             return merged
         return set(self.last_style_ids.get(conversation_id, set()))
 
-    def record_style_ids(self, conversation_id: int, example_ids: set[str] | frozenset[str]) -> None:
+    def record_style_ids(
+        self, conversation_id: int, example_ids: set[str] | frozenset[str]
+    ) -> None:
         current = set(example_ids)
         self.last_style_ids[conversation_id] = current
-        window = self.style_history.setdefault(
-            conversation_id, deque(maxlen=STYLE_HISTORY_WINDOW)
-        )
+        window = self.style_history.setdefault(conversation_id, deque(maxlen=STYLE_HISTORY_WINDOW))
         window.append(current)
 
     def spawn(self, coroutine: Coroutine[Any, Any, Any]) -> asyncio.Task:

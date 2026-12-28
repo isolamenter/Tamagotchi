@@ -160,7 +160,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("JSONDecodeError", logs)
         self.assertIn("Expecting value", logs)
         self.assertIn("line=1 column=1 position=0 chars=23", logs)
-        self.assertIn("preview='internal malformed json'", logs)
+        self.assertNotIn("internal malformed json", logs)
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
         self.assertNotIn("internal", rows[-1]["content"])
 
@@ -170,7 +170,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             await self.c.services.reply.handle_message_event(event("@_bot 你好"))
         logs = "\n".join(captured.output)
         self.assertIn("error=ValueError", logs)
-        self.assertIn("Invalid reply contract", logs)
+        self.assertNotIn("Invalid reply contract", logs)
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
         self.assertEqual(rows[-1]["content"], self.c.config.fallback_replies["empty_llm"])
 
@@ -254,6 +254,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                     mode="reaction",
                     meme_user_text="来吃饭",
                 )
+                await asyncio.gather(*self.c.runtime.background_tasks)
         calls = self.c.feishu.calls
         self.assertEqual(sum(c[0] == "image" for c in calls), 11)
         self.assertEqual(sum(c[0] == "upload" for c in calls), 1)

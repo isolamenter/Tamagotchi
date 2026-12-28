@@ -33,7 +33,7 @@ class DeliveryService:
         self.llm = llm
         self._image_keys: dict[str, str] = {}
 
-    async def _send_meme(self, chat_id: str, tag: str) -> bool:
+    async def _send_meme(self, chat_id: str, tag: str, stale) -> bool:
         scene = self.config.meme_catalog.scenes.get(tag)
         if scene is None or not scene["enabled"]:
             return False
@@ -47,6 +47,8 @@ class DeliveryService:
                 if not key:
                     return False
                 self._image_keys[tag] = key
+            if stale():
+                return False
             await self.feishu.send_image(chat_id, key)
             return True
         except Exception as exc:
@@ -81,14 +83,27 @@ class DeliveryService:
         source: str,
         mode: str,
         user_text: str,
+        revision: int,
+        observer_revision: int,
     ) -> None:
         if source != "direct" or mode not in {"reaction", "normal"}:
             return
         if not user_text.strip() or self.config.meme_catalog.opted_out(user_text):
             return
+
+        def stale():
+            return (
+                self.runtime.stale(conversation_id, revision)
+                or self.runtime.observer_revision.get(conversation_id, 0) != observer_revision
+            )
+
+        if stale():
+            return
         tag, _evidence, reason = await self._select_meme(user_text, text)
+        if stale():
+            return
         if not reason:
-            if await self._send_meme(chat_id, tag):
+            if await self._send_meme(chat_id, tag, stale):
                 await self.messages.set_meme_tag(message_id, tag)
             else:
                 reason = "send_failed"
@@ -116,6 +131,9 @@ class DeliveryService:
     ) -> int:
         if not text.strip():
             raise ValueError("Cannot send an empty reply")
+        self.runtime.advance_dialogue(conversation_id)
+        revision = self.runtime.dialogue_revision[conversation_id]
+        observed = self.runtime.observer_revision.get(conversation_id, 0)
         if as_card:
             elements = [{"tag": "markdown", "content": text}]
             if image_key:
@@ -155,7 +173,7 @@ class DeliveryService:
             source_message_id=source_message_id or "",
         )
         self.runtime.record_style_ids(conversation_id, example_ids)
-        await self.conversations.mutate_state(
+        state = await self.conversations.mutate_state(
             conversation_id,
             lambda s: {
                 **s,
@@ -166,19 +184,28 @@ class DeliveryService:
                 else s["last_proactive_answered"],
             },
         )
+        if source == "direct" and proactive_answered:
+            self.runtime.stats(conversation_id).record_answer(
+                conversation_id, state["last_proactive_ts"]
+            )
         if meme_user_text:
-            await self._maybe_send_meme(
-                conversation_id,
-                chat_id,
-                message_id,
-                text,
-                source,
-                mode,
-                meme_user_text,
+            self.runtime.spawn(
+                self._maybe_send_meme(
+                    conversation_id,
+                    chat_id,
+                    message_id,
+                    text,
+                    source,
+                    mode,
+                    meme_user_text,
+                    revision,
+                    observed,
+                )
             )
         return message_id
 
     async def send_image(self, conversation_id: int, chat_id: str, content: bytes) -> str:
+        self.runtime.advance_dialogue(conversation_id)
         image_key = await self.feishu.upload_image(content)
         if not image_key:
             raise RuntimeError("image upload failed")

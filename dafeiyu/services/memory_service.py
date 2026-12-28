@@ -8,7 +8,7 @@ import time
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext, spoken_name
 from dafeiyu.domain.memory import MemoryDomain
-from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS, LLMClient
+from dafeiyu.integrations.llm_client import LLMClient
 from dafeiyu.repositories.memory_repo import MemoryRepository
 from dafeiyu.runtime import RuntimeState
 
@@ -349,10 +349,9 @@ class MemoryService:
                             card["kind"] = "hearsay"
                 except Exception as exc:
                     log.warning(
-                        "compress parse/json error for conversation %d: %s reason=%r",
+                        "compress parse/json error for conversation %d: %s",
                         conversation_id,
                         type(exc).__name__,
-                        str(exc)[:NON_JSON_PREVIEW_CHARS],
                     )
                     await self._record_compress_failure(
                         conversation_id, compress_fail_count, new_until_id, to_compress

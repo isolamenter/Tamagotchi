@@ -3,16 +3,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import replace
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext, spoken_name
 from dafeiyu.domain.reply import ConversationDecision, GeneratedReply, reply_json_schema
-from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS, ContentBlockedError, LLMClient
+from dafeiyu.integrations.llm_client import ContentBlockedError, LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
 from dafeiyu.repositories.system_repo import SystemRepository
-from dafeiyu.runtime import RuntimeState
+from dafeiyu.runtime import RuntimeState, metrics
 from dafeiyu.services.delivery import DeliveryService
 from dafeiyu.services.incoming import IncomingMessage, IncomingService
 from dafeiyu.services.memory_service import MemoryService
@@ -56,6 +57,7 @@ class ReplyService:
     ) -> tuple[str, ConversationDecision]:
         subjects = {item.sender_open_id for item in items if item.sender_open_id}
         subjects.update(m["open_id"] for item in items for m in item.mentions)
+        started = time.monotonic()
         decision = ConversationDecision(subjects)
         if self.memory.identities is not None and self.config.settings.get("memory", {}).get(
             "identity_resolve_enabled", True
@@ -89,6 +91,8 @@ class ReplyService:
                     self.config.settings.get("memory", {}).get("identity_resolve_timeout_sec", 8)
                 ),
             )
+        self._timing(conversation_id, "decision", started)
+        started = time.monotonic()
         if decision.need_memory:
             recall = await self.memory.build_recall_block(
                 conversation_id,
@@ -107,6 +111,7 @@ class ReplyService:
             )
         else:
             recall = ""
+        self._timing(conversation_id, "recall", started)
         return recall, decision
 
     async def _quoted_context(self, conversation_id: int, parent_id: str) -> str:
@@ -179,6 +184,7 @@ class ReplyService:
                 recall.strip(),
                 decision.notice.strip(),
                 time_notice,
+                self.context.mood_notice(history),
                 style_text,
                 self.config.persona_reinforcement,
                 decision.guidance(),
@@ -206,6 +212,7 @@ class ReplyService:
                     ),
                 }
             )
+        started = time.monotonic()
         content = await self.llm.chat_json(
             messages,
             max_tokens=self.config.reply_max_tokens,
@@ -215,6 +222,7 @@ class ReplyService:
             search_prose_fallback=GeneratedReply.wrap_plain_text,
             prompt_cache_key=f"dafeiyu:reply:{conversation_id}",
         )
+        self._timing(conversation_id, "generation", started)
         reply = replace(
             GeneratedReply.parse(content),
             example_ids=frozenset(example_ids),
@@ -238,6 +246,9 @@ class ReplyService:
             conversation_id = await self.conversations.find_conversation(message.chat_id)
             if conversation_id is None:
                 return
+            self.runtime.observer_revision[conversation_id] = (
+                self.runtime.observer_revision.get(conversation_id, 0) + 1
+            )
             self.runtime.observer_buffer.setdefault(conversation_id, []).append(
                 {
                     "content": message.text,
@@ -257,13 +268,44 @@ class ReplyService:
                 await self.observer.flush_observer_buffer(conversation_id)
             return
         conversation_id = await self.conversations.get_or_create_conversation(message.chat_id)
+        self.runtime.advance_dialogue(conversation_id)
+        self.runtime.queued_at.setdefault(conversation_id, time.monotonic())
         self.runtime.chat_pending_messages.setdefault(conversation_id, []).append(message)
         async with self.runtime.chat_lock(conversation_id):
             while self.runtime.chat_pending_messages.get(conversation_id):
-                await asyncio.sleep(self.config.reply_debounce_sec)
+                pending = self.runtime.chat_pending_messages[conversation_id]
+                delay = self._debounce(pending)
+                await asyncio.sleep(delay)
+                # A follow-up arriving during a short greeting restores the usual batch window.
+                if len(pending) > 1 and delay < self.config.reply_debounce_sec:
+                    await asyncio.sleep(self.config.reply_debounce_sec - delay)
+                queued = self.runtime.queued_at.pop(conversation_id)
+                self._timing(conversation_id, "queue", queued)
                 items = self.runtime.chat_pending_messages.pop(conversation_id, [])
                 await self.observer.flush_observer_buffer(conversation_id)
                 await self._reply_batch(conversation_id, items)
+                self._timing(conversation_id, "total", queued)
+
+    @staticmethod
+    def _timing(cid: int, stage: str, started: float) -> None:
+        metrics.info(
+            "reply timing conversation=%d stage=%s ms=%.1f",
+            cid,
+            stage,
+            (time.monotonic() - started) * 1000,
+        )
+
+    def _debounce(self, items: list[IncomingMessage]) -> float:
+        window = self.config.reply_debounce_sec
+        item = items[0]
+        text = item.text.strip().rstrip("！!。~～")
+        if (
+            len(items) == 1
+            and not item.fallback
+            and text in {"你好", "嗨", "哈喽", "早", "早安", "晚安", "谢谢", "收到", "好的"}
+        ):
+            return min(window, 0.5)
+        return window
 
     async def _acknowledge(self, message_id: str) -> str:
         emoji = self.config.settings.get("reply", {}).get("processing_reaction", "")
@@ -332,10 +374,7 @@ class ReplyService:
                     reason = (
                         f"{exc.msg}; line={exc.lineno} column={exc.colno} "
                         f"position={exc.pos} chars={len(exc.doc)} "
-                        f"preview={exc.doc[:NON_JSON_PREVIEW_CHARS]!r}"
                     )
-                elif str(exc):
-                    reason = str(exc)[:NON_JSON_PREVIEW_CHARS]
                 log.warning(
                     "reply generation failed conversation=%d error=%s reason=%r",
                     conversation_id,
@@ -352,6 +391,7 @@ class ReplyService:
             )
             reply = GeneratedReply(fallback_text, "reaction")
         try:
+            started = time.monotonic()
             await self.delivery.send(
                 conversation_id,
                 last.chat_id,
@@ -364,6 +404,7 @@ class ReplyService:
                 proactive_answered=reply.proactive_answered,
                 example_ids=reply.example_ids,
             )
+            self._timing(conversation_id, "delivery", started)
         except Exception as exc:
             log.error(
                 "reply delivery failed conversation=%d error=%s",

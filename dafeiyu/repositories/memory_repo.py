@@ -106,6 +106,11 @@ class MemoryRepository:
 
         return await asyncio.to_thread(read)
 
+    @staticmethod
+    def _freshness(now: float, ts: float, expires: float | None) -> float:
+        lifetime = max(1, expires - ts) if expires else 30 * 86400
+        return 1 - 0.2 * min(1, max(0, now - ts) / lifetime)
+
     def _score_cards(
         self,
         conversation_id: int,
@@ -147,17 +152,25 @@ class MemoryRepository:
             ).fetchall()
         if not rows:
             return []
+        now = time.time()
         scored = []
         for row in rows:
             vec = self.memory_domain.vec_unpack(row["vec"])
             sim = self.memory_domain.cosine(q_vec, vec)
-            scored.append((sim, row))
+            if sim <= 0 or sim < self.config.recall_min_similarity:
+                continue
+            weight = 1.0
+            if row["profile_category"] == "current_event" or row["expires_at"] is not None:
+                evidence = json.loads(row["evidence"])
+                ts = max(
+                    (e["ts"] for e in evidence if isinstance(e, dict) and e.get("ts")),
+                    default=row["created_at"],
+                )
+                weight = self._freshness(now, ts, row["expires_at"])
+            scored.append((sim * weight, sim, row))
         scored.sort(key=lambda item: item[0], reverse=True)
         out = []
-        min_sim = max(0.0, float(self.config.recall_min_similarity))
-        for sim, row in scored[:k]:
-            if sim <= 0.0 or sim < min_sim:
-                continue
+        for _, sim, row in scored[:k]:
             out.append(
                 {
                     **self._attribution(row),

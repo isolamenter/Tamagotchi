@@ -113,3 +113,11 @@ uv run --frozen python -m dafeiyu.tools.reembed --help
 - [docs/specs/character.md](docs/specs/character.md)：角色外观、参考图与 meme/梦境视觉验收规范。
 - [docs/decisions/](docs/decisions/)：已确认的架构与数据迁移决策。
 - [docs/plans/](docs/plans/)：复杂多阶段任务的历史/待办计划文档。
+
+## 对话运行指标
+
+服务启动后通过 `dafeiyu.metrics` 输出 INFO 日志。模型异常只保留类型、解析位置、长度等诊断信息，省略响应正文预览和任意异常文本。
+
+- `reply timing` 按会话记录直接回复各阶段的毫秒数。queue 从批次首条入队起算，包含等锁与防抖。decision、recall、generation、delivery 分别记录决策、记忆、正文生成和文字投递落库。total 从入队到批处理结束，不含入队前的消息解析和后台梗图。并行工作和失败路径会使各阶段之和与总耗时不同。
+- `interjections` 按会话累计普通主动评估尝试、实际发言和获回应话题数。send_rate 为发言数除以评估数，answer_rate 为获回应数除以发言数。直接回复和旁听评估均可确认回应，同一次插话只计一次。分母为空显示 0，重启清零，不计定时内容及 GM 手动发言。
+- `openai response` 记录模型返回的输入、输出、缓存与推理 token 数，缺失时显示 None。实际费用以渠道账单为准。

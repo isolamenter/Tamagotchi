@@ -155,6 +155,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        metrics = logging.getLogger("dafeiyu.metrics")
+        if metrics.level == logging.NOTSET:
+            metrics.setLevel(logging.INFO)
+        if not metrics.hasHandlers():
+            metrics.addHandler(logging.StreamHandler())
+
         async def initialize_style() -> None:
             try:
                 await asyncio.wait_for(

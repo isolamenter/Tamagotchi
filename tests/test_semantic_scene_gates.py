@@ -132,9 +132,11 @@ class SemanticSceneGateTests(unittest.TestCase):
 
 class SemanticMemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        from dafeiyu.runtime import RuntimeState
         from dafeiyu.services.delivery import DeliveryService
 
         self.delivery = DeliveryService.__new__(DeliveryService)
+        self.delivery.runtime = RuntimeState()
         self.delivery.config = SimpleNamespace(meme_catalog=catalog_fixture())
         self.delivery.messages = SimpleNamespace(set_meme_tag=AsyncMock())
         self.delivery._select_meme = AsyncMock(return_value=("", "", "no_match"))
@@ -142,7 +144,7 @@ class SemanticMemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_semantic_rejection_keeps_image_unsent(self):
         await self.delivery._maybe_send_meme(
-            1, "fixture", 1, "我在呢", "direct", "normal", "你好，我很难过"
+            1, "fixture", 1, "我在呢", "direct", "normal", "你好，我很难过", 0, 0
         )
         self.delivery._select_meme.assert_awaited_once()
         self.delivery._send_meme.assert_not_awaited()
@@ -150,7 +152,7 @@ class SemanticMemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_substantive_reply_never_reaches_review_or_image_send(self):
         await self.delivery._maybe_send_meme(
-            1, "fixture", 1, "先检查日志", "direct", "substantive", "你好，查下报错"
+            1, "fixture", 1, "先检查日志", "direct", "substantive", "你好，查下报错", 0, 0
         )
         self.delivery._select_meme.assert_not_awaited()
         self.delivery._send_meme.assert_not_awaited()

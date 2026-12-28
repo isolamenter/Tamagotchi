@@ -162,6 +162,43 @@ class DialogueDecisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[新消息]", self.c.llm.calls[-1][-1]["content"])
         self.assertEqual(len(self.c.llm.calls), 1)
 
+    async def test_timing_debounce_and_mood(self):
+        item = await self.c.services.incoming.parse(event("@_bot 你好"))
+        self.reply.config = replace(self.c.config, reply_debounce_sec=1.5)
+        self.assertEqual(self.reply._debounce([item]), 0.5)
+        self.assertEqual(self.reply._debounce([item, item]), 1.5)
+        self.assertEqual(self.reply._debounce([replace(item, text="还有一个问题")]), 1.5)
+        self.reply.config = self.c.config
+        for age, expected in [(1, "延续"), (310, "淡下来"), (1801, "不要沿用")]:
+            self.assertIn(
+                expected,
+                self.reply.context.mood_notice([{"role": "assistant", "ts": time.time() - age}]),
+            )
+        self.c.llm.responses.append('{"reply_mode":"normal","reply":"在呢"}')
+        with self.assertLogs("dafeiyu", "INFO") as logs:
+            await self.reply.handle_message_event(event("@_bot 你好"))
+        for stage in ("queue", "decision", "recall", "generation", "delivery", "total"):
+            self.assertIn("stage=" + stage + " ms=", " ".join(logs.output))
+
+    async def test_direct_reply_during_generation_invalidates_interjection(self):
+        await self.c.message_repo.append_message(
+            self.cid, "user", "接着呢", sender_open_id="alice", is_observer=True, source="observer"
+        )
+        self.auto.evaluate_proactive_speaking = AsyncMock(return_value=("追问", "话题"))
+        original = self.auto.prepare_reply
+
+        async def interrupted(*args, **kwargs):
+            self.assertFalse(self.c.runtime.chat_lock(self.cid).locked())
+            self.c.llm.responses.append('{"reply_mode":"normal","reply":"先回答你"}')
+            await self.reply.handle_message_event(event("@_bot 帮个忙"))
+            self.c.llm.responses.append('{"reply_mode":"normal","reply":"过期插话"}')
+            return await original(*args, **kwargs)
+
+        self.auto.prepare_reply = interrupted
+        self.assertFalse(await self.auto.maybe_interject(self.cid, "chat-fixture"))
+        rows = await self.c.message_repo.recent_messages(self.cid, 10)
+        self.assertEqual([x["content"] for x in rows if x["role"] == "assistant"], ["先回答你"])
+
     async def test_high_continuation_speaks_during_soft_cooldown_and_other_directed_attenuates(
         self,
     ):
@@ -194,6 +231,15 @@ class DialogueDecisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.c.llm.calls), 2)
         self.assertIn("群友正在延续与你的对话", self.c.llm.chat_calls[0][-2]["content"])
         self.assertEqual(self.c.feishu.calls[-1][0], "text")
+        stats = self.c.runtime.stats(self.cid)
+        self.assertEqual((stats.evaluated, stats.sent, stats.answered), (1, 1, 0))
+        ts = stats.pending_ts
+        self.assertIsNotNone(ts)
+        stats.record_answer(self.cid, ts - 1)
+        self.assertEqual(stats.answered, 0)
+        stats.record_answer(self.cid, ts)
+        stats.record_answer(self.cid, ts)
+        self.assertEqual(stats.answered, 1)
 
     async def test_unanswered_eval_backoff_reduces_repeated_calls(self):
         now = time.time()

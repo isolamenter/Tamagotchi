@@ -10,7 +10,7 @@ from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext
 from dafeiyu.domain.reply import GeneratedReply, reply_json_schema
 from dafeiyu.domain.state import StateDomain
-from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS, LLMClient
+from dafeiyu.integrations.llm_client import LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
 from dafeiyu.repositories.system_repo import SystemRepository
@@ -118,9 +118,10 @@ class AutonomousService:
         if window <= 0 or elapsed >= window:
             return self.config.proactive_base_threshold
         ratio = 1.0 - (elapsed / window)
-        return self.config.proactive_base_threshold + (
-            self.config.proactive_high_threshold - self.config.proactive_base_threshold
-        ) * ratio
+        return (
+            self.config.proactive_base_threshold
+            + (self.config.proactive_high_threshold - self.config.proactive_base_threshold) * ratio
+        )
 
     def eval_interval_sec(self, state: dict, status: dict) -> float:
         base = max(1.0, min(55.0, float(self.config.tick_interval_sec) - 5.0))
@@ -170,6 +171,7 @@ class AutonomousService:
             for part in (
                 recall.strip(),
                 time_notice,
+                self.context.mood_notice(history),
                 examples,
                 self.config.persona_reinforcement,
                 prompt,
@@ -195,36 +197,6 @@ class AutonomousService:
             )
         )
         return reply, frozenset(ids)
-
-    async def _speak(
-        self,
-        conversation_id: int,
-        chat_id: str,
-        prompt: str,
-        query: str,
-        *,
-        source: str,
-        max_tokens: int,
-        extra_state: dict,
-        subject_ids: set[str] | None = None,
-    ) -> tuple[str, dict]:
-        # Scheduled content calls prepare_reply directly under its own longer limit.
-        async with asyncio.timeout(self.config.reply_timeout_sec):
-            reply, ids = await self.prepare_reply(
-                conversation_id,
-                prompt,
-                query,
-                max_tokens=max_tokens,
-                subject_ids=subject_ids,
-            )
-        return await self.send_reply(
-            conversation_id,
-            chat_id,
-            reply,
-            source=source,
-            extra_state=extra_state,
-            example_ids=ids,
-        )
 
     async def send_reply(
         self,
@@ -362,7 +334,9 @@ class AutonomousService:
         answered = data.get("proactive_answered", False)
         if type(answered) is not bool:
             raise ValueError("invalid participation flags")
-        if not isinstance(data.get("reason", ""), str) or not isinstance(data.get("topic", ""), str):
+        if not isinstance(data.get("reason", ""), str) or not isinstance(
+            data.get("topic", ""), str
+        ):
             raise ValueError("invalid participation reason/topic")
         threshold = self.speak_threshold(state, now)
         log.info(
@@ -402,14 +376,18 @@ class AutonomousService:
     async def evaluate_proactive_speaking(
         self, conversation_id: int, state: dict, *, allow_reaction: bool = True
     ) -> tuple[str, str] | None:
+        revision = self.runtime.dialogue_revision.get(conversation_id, 0)
         status = await self.conversations.evaluation_status(conversation_id)
         now = time.time()
         if now - status["last_attempt"] < self.eval_interval_sec(state, status):
             return None
         rows, fresh = await self.fresh_activity(conversation_id, state, status["until_id"], now)
-        if not fresh:
+        if not fresh or self.runtime.stale(conversation_id, revision):
             return None
         await self.conversations.record_evaluation(conversation_id, None, now)
+        stats = self.runtime.stats(conversation_id)
+        stats.evaluated += 1
+        stats.report(conversation_id)
         try:
             async with asyncio.timeout(self.config.reply_timeout_sec):
                 decision, reaction, answered = await self._decide_participation(
@@ -419,11 +397,19 @@ class AutonomousService:
                     now=now,
                     fresh_ids={r["id"] for r in fresh},
                 )
+            if self.runtime.stale(conversation_id, revision):
+                return None
             if answered and state["last_proactive_topic"] and not state["last_proactive_answered"]:
                 await self.conversations.mutate_state(
-                    conversation_id, lambda s: {**s, "last_proactive_answered": True}
+                    conversation_id,
+                    lambda s: (
+                        {**s, "last_proactive_answered": True}
+                        if s["last_proactive_ts"] == state["last_proactive_ts"]
+                        else s
+                    ),
                 )
                 state["last_proactive_answered"] = True
+                stats.record_answer(conversation_id, state["last_proactive_ts"])
             await self.conversations.record_evaluation(
                 conversation_id, max(r["id"] for r in fresh), now
             )
@@ -432,7 +418,7 @@ class AutonomousService:
                 and reaction
                 and allow_reaction
                 and fresh[-1].get("is_observer")
-                and not self.runtime.chat_pending_messages.get(conversation_id)
+                and not self.runtime.stale(conversation_id, revision)
             ):
                 target_mid = str(fresh[-1].get("source_message_id") or "").strip()
                 if target_mid:
@@ -440,41 +426,34 @@ class AutonomousService:
             return decision
         except Exception as exc:
             log.warning(
-                "interjection evaluation failed conversation=%d error=%s reason=%r",
+                "interjection evaluation failed conversation=%d error=%s",
                 conversation_id,
                 type(exc).__name__,
-                str(exc)[:NON_JSON_PREVIEW_CHARS],
             )
             return None
 
-    async def _proactive_locked(
-        self,
-        conversation_id: int,
-        chat_id: str,
-        trigger: str,
-        topic: str = "",
-        *,
-        recent_query: str = "",
-        subject_ids: set[str] | None = None,
-    ) -> tuple[str, dict]:
-        if not recent_query or subject_ids is None:
-            rows = await self.messages.recent_messages(conversation_id, limit=10)
-            inferred_query, inferred_subjects = self._recent_query_and_subjects(rows)
-            recent_query = recent_query or inferred_query
-            if subject_ids is None:
-                subject_ids = inferred_subjects
-        return await self._speak(
-            conversation_id,
+    async def _prepare_interjection(
+        self, cid: int, trigger: str
+    ) -> tuple[GeneratedReply, frozenset[str]]:
+        rows = await self.messages.recent_messages(cid, limit=10)
+        query, subjects = self._recent_query_and_subjects(rows)
+        async with asyncio.timeout(self.config.reply_timeout_sec):
+            return await self.prepare_reply(
+                cid,
+                self.config.proactive_prompt.format(trigger=trigger),
+                query or trigger,
+                max_tokens=self.config.reply_max_tokens,
+                subject_ids=subjects,
+            )
+
+    async def _send_interjection(self, cid, chat_id, topic, reply, ids):
+        return await self.send_reply(
+            cid,
             chat_id,
-            self.config.proactive_prompt.format(trigger=trigger),
-            recent_query or trigger,
+            reply,
             source="proactive",
-            max_tokens=self.config.reply_max_tokens,
-            extra_state={
-                "last_proactive_topic": topic,
-                "last_proactive_answered": False,
-            },
-            subject_ids=subject_ids,
+            example_ids=ids,
+            extra_state={"last_proactive_topic": topic, "last_proactive_answered": False},
         )
 
     async def proactive_speak(
@@ -482,37 +461,47 @@ class AutonomousService:
     ) -> tuple[str, dict]:
         async with self.runtime.chat_lock(conversation_id):
             await self.observer.flush_observer_buffer(conversation_id)
-            return await self._proactive_locked(conversation_id, chat_id, trigger, topic)
-
-    async def _maybe_interject_locked(
-        self, conversation_id: int, chat_id: str, state: dict, now: float
-    ) -> bool:
-        if self.state_domain.is_weekend_rest(now):
-            return False
-        if self.min_gap_remaining(state, now) > 0:
-            return False
-        evaluation = await self.evaluate_proactive_speaking(conversation_id, state)
-        if (
-            evaluation is None
-            or self.min_gap_remaining(state, time.time()) > 0
-            or self.runtime.chat_pending_messages.get(conversation_id)
-        ):
-            return False
-        await self._proactive_locked(conversation_id, chat_id, *evaluation)
-        return True
+            reply, ids = await self._prepare_interjection(conversation_id, trigger)
+            return await self._send_interjection(conversation_id, chat_id, topic, reply, ids)
 
     async def maybe_interject(self, conversation_id: int, chat_id: str) -> bool:
-        if (
-            self.runtime.chat_pending_messages.get(conversation_id)
-            or self.runtime.chat_lock(conversation_id).locked()
-        ):
+        cid = conversation_id
+        lock = self.runtime.chat_lock(cid)
+        revision = self.runtime.dialogue_revision.get(cid, 0)
+        if lock.locked() or self.runtime.stale(cid, revision):
             return False
-        handled, sent = await self.scheduled.maybe_publish(conversation_id, chat_id)
+        handled, sent = await self.scheduled.maybe_publish(cid, chat_id)
         if handled:
             return sent
-        async with self.runtime.chat_lock(conversation_id):
-            state = await self.conversations.load_conversation_state(conversation_id)
-            return await self._maybe_interject_locked(conversation_id, chat_id, state, time.time())
+        state = await self.conversations.load_conversation_state(cid)
+        now = time.time()
+        if (
+            lock.locked()
+            or self.runtime.stale(cid, revision)
+            or self.state_domain.is_weekend_rest(now)
+            or self.min_gap_remaining(state, now) > 0
+        ):
+            return False
+        evaluation = await self.evaluate_proactive_speaking(cid, state)
+        if not evaluation or lock.locked() or self.runtime.stale(cid, revision):
+            return False
+        trigger, topic = evaluation
+        reply, ids = await self._prepare_interjection(cid, trigger)
+        async with lock:
+            current = await self.conversations.load_conversation_state(cid)
+            now = time.time()
+            if (
+                self.runtime.stale(cid, revision)
+                or self.state_domain.is_weekend_rest(now)
+                or self.min_gap_remaining(current, now) > 0
+            ):
+                return False
+            _, sent_state = await self._send_interjection(cid, chat_id, topic, reply, ids)
+            stats = self.runtime.stats(cid)
+            stats.sent += 1
+            stats.pending_ts = sent_state["last_proactive_ts"]
+            stats.report(cid)
+            return True
 
     async def tick_conversation(
         self,

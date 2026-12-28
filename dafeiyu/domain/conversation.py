@@ -35,6 +35,18 @@ class ConversationContext:
     def render_style_examples(self, query: str, *, scope: str = "reply") -> str:
         return self.style_domain.render_examples_block(query, scope=scope)
 
+    @staticmethod
+    def mood_notice(history: list[dict]) -> str:
+        last = next((row for row in reversed(history) if row["role"] == "assistant"), None)
+        if not last:
+            return ""
+        age = time.time() - float(last.get("ts") or 0)
+        if 0 <= age < 300:
+            return "若同一人还在聊同一件事，自然延续刚才的情绪；换人或换话题就重新判断。"
+        if 300 <= age < HISTORY_GAP_SEC:
+            return "刚才的情绪已淡下来，以眼前语气为主，不延续旧玩笑或委屈。"
+        return "不要沿用上次聊天的情绪，按当前情境回应。"
+
     def current_time_notice(
         self,
         now: float | None = None,

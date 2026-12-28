@@ -91,6 +91,22 @@ class RepositoryTests(unittest.IsolatedAsyncioTestCase):
         scored = await self.memory.score_cards(conversation_id, [1.0, 0.0], 1)
         self.assertEqual(scored[0]["id"], card_id)
 
+    async def test_event_age_changes_rank_but_not_raw_similarity(self):
+        cid = await self.conversations.get_or_create_conversation("ranking")
+        cards = [dict(when="", who="", what=x, vibe="", hooks="") for x in ("新", "旧")]
+        fresh, old = await self.memory.save_compressed_cards(cid, cards, new_until_id=0)
+        for mid, card in (fresh, old):
+            await self.memory.store_embedding(mid, card["what"], [1.0, 0.0])
+        now = time.time()
+        with self.db.connect() as conn:
+            conn.execute(
+                "UPDATE memories SET profile_category='current_event', expires_at=?, evidence=json_array(json_object('ts',?)) WHERE id=?",
+                (now + 86400, now - 9 * 86400, old[0]),
+            )
+        rows = await self.memory.score_cards(cid, [1, 0], 2)
+        self.assertEqual([x["id"] for x in rows], [fresh[0], old[0]])
+        self.assertEqual([x["score"] for x in rows], [1, 1])
+
     async def test_compress_empty_cards_does_not_advance_until_id(self):
         conversation_id = await self.conversations.get_or_create_conversation("oc_compress")
         # 0 张可用卡：不推进 summary_until_id（否则消息静默丢失）

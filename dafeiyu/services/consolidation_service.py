@@ -7,7 +7,6 @@ import time
 
 from dafeiyu.domain.consolidation import CONSOLIDATION_JSON_SCHEMA, PROMPT, validate_result
 from dafeiyu.domain.conversation import spoken_name
-from dafeiyu.integrations.llm_client import NON_JSON_PREVIEW_CHARS
 
 log = logging.getLogger("dafeiyu")
 
@@ -236,10 +235,9 @@ class ConsolidationService:
                 await self.memory.memory_repo.prune_inactive_embeddings(cid)
             except Exception as exc:
                 log.warning(
-                    "daily consolidation failed conversation=%d error=%s reason=%r",
+                    "daily consolidation failed conversation=%d error=%s",
                     cid,
                     type(exc).__name__,
-                    str(exc)[:NON_JSON_PREVIEW_CHARS],
                 )
                 await self.identities.fail(cid, type(exc).__name__)
                 return False
