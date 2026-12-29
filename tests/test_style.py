@@ -50,7 +50,11 @@ class StyleCacheTests(unittest.IsolatedAsyncioTestCase):
         service = StyleService(self.config, StyleDomain(self.config), self.repo, llm)
         await service.initialize()
         self.assertTrue(service.ready)
-        self.assertEqual([size for _purpose, size in llm.calls], [50, 50, 50, 10])
+        phrases = len(service.domain.examples)
+        cards = len(service.domain.example_cards)
+        expected = phrases + cards
+        batches = [min(50, expected - start) for start in range(0, expected, 50)]
+        self.assertEqual([size for _purpose, size in llm.calls], batches)
         with self.db.connect() as conn:
             count = conn.execute("SELECT COUNT(*) FROM style_embeddings").fetchone()[0]
             dimensions = {
@@ -59,7 +63,7 @@ class StyleCacheTests(unittest.IsolatedAsyncioTestCase):
                     "SELECT DISTINCT dimension FROM style_embeddings"
                 ).fetchall()
             }
-        self.assertEqual(count, 160)
+        self.assertEqual(count, expected)
         self.assertEqual(dimensions, {3})
         with self.db.connect() as conn:
             type_counts = dict(
@@ -67,7 +71,7 @@ class StyleCacheTests(unittest.IsolatedAsyncioTestCase):
                     "SELECT embedding_type, COUNT(*) FROM style_embeddings GROUP BY embedding_type"
                 ).fetchall()
             )
-        self.assertEqual(type_counts, {"catchphrase": 100, "example_card": 60})
+        self.assertEqual(type_counts, {"catchphrase": phrases, "example_card": cards})
         block, _ = await service.render_examples_block("你懂吗")
         self.assertIn("第一环节", block)
         self.assertIn("第二环节", block)

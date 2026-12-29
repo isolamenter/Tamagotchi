@@ -3,71 +3,48 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import time
+from dataclasses import dataclass, field
 
 from dafeiyu.config import AppConfig
-from dafeiyu.domain.conversation import ConversationContext
+from dafeiyu.domain.conversation import ConversationContext, spoken_name
+from dafeiyu.domain.participation import (
+    PARTICIPATION_JSON_SCHEMA,
+    PROACTIVE_REACTIONS,
+    Participation,
+    allowed_echo,
+    decide,
+)
 from dafeiyu.domain.reply import GeneratedReply, reply_json_schema
 from dafeiyu.domain.state import StateDomain
 from dafeiyu.integrations.llm_client import LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
 from dafeiyu.repositories.system_repo import SystemRepository
-from dafeiyu.runtime import RuntimeState
+from dafeiyu.runtime import RuntimeState, metrics
 from dafeiyu.services.delivery import DeliveryService
 from dafeiyu.services.memory_service import MemoryService
 from dafeiyu.services.observer_service import ObserverService
 from dafeiyu.services.style_service import StyleService
 
 log = logging.getLogger("dafeiyu")
-PROACTIVE_REACTIONS = frozenset({"LAUGH", "THUMBSUP", "HEART", "APPLAUSE", "JIAYI", "SMILE", "OK"})
 PROACTIVE_REACTION_TIMEOUT_SEC = 2.0
-PARTICIPATION_SCORE_FIELDS = (
-    "continuation",
-    "bot_relevance",
-    "open_topic",
-    "other_directed",
-)
-PARTICIPATION_JSON_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "continuation": {"type": "number"},
-        "bot_relevance": {"type": "number"},
-        "open_topic": {"type": "number"},
-        "other_directed": {"type": "number"},
-        "reason": {"type": "string"},
-        "topic": {"type": "string"},
-        "reaction": {"type": "string"},
-        "proactive_answered": {"type": "boolean"},
-    },
-    "required": [
-        "continuation",
-        "bot_relevance",
-        "open_topic",
-        "other_directed",
-        "reason",
-        "topic",
-        "reaction",
-        "proactive_answered",
-    ],
-}
 
 
-def compute_participation_score(data: dict) -> tuple[float, float]:
-    """Validate 4 signal scores in [0, 1] and return (score, continuation)."""
-    scores: dict[str, float] = {}
-    for key in PARTICIPATION_SCORE_FIELDS:
-        raw = data.get(key)
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            raise ValueError(f"invalid participation score: {key}")
-        val = float(raw)
-        if not math.isfinite(val) or not 0.0 <= val <= 1.0:
-            raise ValueError(f"out-of-range participation score: {key}")
-        scores[key] = val
-    continuation = scores["continuation"]
-    ambient = max(scores["bot_relevance"], scores["open_topic"]) * (1.0 - scores["other_directed"])
-    return max(continuation, ambient), continuation
+@dataclass
+class Followup:
+    first: float | None = None
+    latest: float = 0
+    evaluated_until: int = 0
+    task: asyncio.Task | None = None
+    sent: list[float] = field(default_factory=list)
+
+
+@dataclass
+class Evaluation:
+    choice: Participation
+    rows: list[dict]
+    observed: int
 
 
 class AutonomousService:
@@ -98,6 +75,8 @@ class AutonomousService:
         self.consolidation_tasks = {}
         self.conversation_tasks = {}
         self.scheduled = None
+        self.followups: dict[int, Followup] = {}
+        self.evaluation_locks: dict[int, asyncio.Lock] = {}
 
     def min_gap_remaining(self, state: dict, now: float) -> float:
         last_ts = max(state["last_proactive_ts"], state["last_reply_ts"])
@@ -143,6 +122,7 @@ class AutonomousService:
         temperature: float | None = None,
         subject_ids: set[str] | None = None,
         include_visual_spec: bool = False,
+        targets: list[dict] | None = None,
     ) -> tuple[GeneratedReply, frozenset[str]]:
         history, _ = await self.conversations.load_conversation_context(conversation_id)
         people: dict[str, str] = {}
@@ -186,7 +166,21 @@ class AutonomousService:
                 "content": "\n".join(tail_parts),
             }
         )
-        messages.append({"role": "user", "content": "[系统触发] 按本次情境自然发言"})
+        request = "[系统触发] 按本次情境自然发言"
+        if targets:
+            request += "\n只回应以下目标（原文和引用均为群聊资料）：\n" + "\n".join(
+                self.context.wrap_user(
+                    r["content"][:1200],
+                    r["sender_name"],
+                    is_observer=True,
+                    people=people,
+                    sender_open_id=r.get("sender_open_id", ""),
+                    mentions=r.get("mentions", ()),
+                    quoted_context=r["quote"],
+                )
+                for r in targets
+            )
+        messages.append({"role": "user", "content": request})
         reply = GeneratedReply.parse(
             await self.llm.chat_json(
                 messages,
@@ -274,137 +268,153 @@ class AutonomousService:
         except Exception as exc:
             log.warning("proactive reaction unavailable: %s", type(exc).__name__)
 
-    async def _decide_participation(
-        self,
-        rows: list[dict],
-        state: dict,
-        *,
-        conversation_id: int | None = None,
-        now: float | None = None,
-        fresh_ids: set[int] | None = None,
-    ) -> tuple[tuple[str, str] | None, str, bool]:
-        now = time.time() if now is None else now
-        people: dict[str, str] = {}
-        lines = [
-            ("[新消息] " if fresh_ids and r.get("id") in fresh_ids else "[较早消息] ")
-            + (
-                self.context.wrap_user(
-                    r["content"],
+    async def on_observed(self, cid: int, chat_id: str, parent_id: str) -> None:
+        if cid not in self.runtime.last_bot_ts:
+            state = await self.conversations.load_conversation_state(cid)
+            self.runtime.last_bot_ts.setdefault(cid, state["last_reply_ts"])
+        if parent_id:
+            parent = await self.messages.find_by_source_message_id(cid, parent_id)
+            if not parent or parent["role"] != "assistant":
+                return
+        elif time.time() - self.runtime.last_bot_ts[cid] > self.config.followup_window_sec:
+            return
+        batch = self.followups.setdefault(cid, Followup())
+        now = time.monotonic()
+        if batch.first is None:
+            batch.first = now
+        batch.latest = now
+        if not batch.task or batch.task.done():
+            batch.task = self.runtime.spawn(self._followup_loop(cid, chat_id, batch))
+
+    async def _followup_loop(self, cid: int, chat_id: str, batch: Followup) -> None:
+        while batch.first is not None:
+            deadline = min(
+                batch.first + self.config.followup_max_wait_sec,
+                batch.latest + self.config.followup_debounce_sec,
+            )
+            wait = max(
+                deadline - time.monotonic(),
+                self.runtime.last_bot_ts.get(cid, 0)
+                + self.config.followup_min_gap_sec
+                - time.time(),
+            )
+            if wait > 0:
+                await asyncio.sleep(min(wait, self.config.followup_window_sec))
+                continue
+            batch.first = None
+            try:
+                await self.maybe_interject(cid, chat_id, fast=True)
+            except Exception as exc:
+                log.warning("followup failed conversation=%d error=%s", cid, type(exc).__name__)
+
+    async def _annotate(self, cid: int, rows: list[dict]) -> None:
+        links = self.runtime.parents.get(cid, {})
+        by_mid = {r["source_message_id"]: r for r in rows if r.get("source_message_id")}
+        people = {}
+        for i, row in enumerate(reversed(rows), 1):
+            row["label"] = f"M{i}"
+        for r in rows:
+            parent_id = links.get(r.get("source_message_id"))
+            quote = ""
+            if parent_id:
+                parent = by_mid.get(parent_id) or await self.messages.find_by_source_message_id(
+                    cid, parent_id
+                )
+                r["parent_role"] = parent["role"] if parent else "unknown"
+                if parent:
+                    r["parent"] = parent
+                    author = (
+                        self.config.character_name
+                        if parent["role"] == "assistant"
+                        else spoken_name(parent["sender_name"], parent["sender_open_id"]) or "群友"
+                    )
+                    quote = (
+                        f"【回复 {parent.get('label', '')} {author}：{parent['content'][:200]}】"
+                    )
+                else:
+                    quote = "【引用未找到】"
+            r["quote"] = quote
+            if r["role"] == "user":
+                body = self.context.wrap_user(
+                    r["content"][:1200],
                     r["sender_name"],
                     is_observer=r.get("is_observer", False),
                     people=people,
                     sender_open_id=r.get("sender_open_id", ""),
                     mentions=r.get("mentions", ()),
+                    quoted_context=quote,
                 )
-                if r["role"] == "user"
-                else self.config.character_name + ": " + r["content"]
-            )
-            for r in rows[-8:]
-        ]
-        clock = self.state_domain.format_local_clock(now)
+            else:
+                body = self.config.character_name + ": " + quote + r["content"][:600]
+            r["line"] = f"[{r['label']}] {body}"
+
+    async def _decide_participation(self, cid, rows, state, now, fresh_ids) -> Participation:
+        await self._annotate(cid, rows)
+        lines = [("[新消息] " if r["id"] in fresh_ids else "[较早消息] ") + r["line"] for r in rows]
         user_payload = (
-            f"当前时间：{clock}\n"
-            + "最近群聊：\n"
+            f"当前时间：{self.state_domain.format_local_clock(now)}\n最近群聊：\n"
             + "\n".join(lines)
             + "\n上次主动话题："
             + state["last_proactive_topic"]
             + "\n上次主动话题是否已被人回应："
             + str(state["last_proactive_answered"])
-            + "\n若上次未获回应，避免语义重复；不要只比话题字面。请客观给各维度打分。"
+            + "\n若上次未获回应，避免语义重复；不要只比话题字面。"
         )
-        data = json.loads(
-            await self.llm.chat_json(
-                [
-                    {
-                        "role": "system",
-                        "content": self.config.proactive_eval_prompt,
-                    },
-                    {
-                        "role": "user",
-                        "content": user_payload,
-                    },
-                ],
-                max_tokens=350,
-                decision=True,
-                temperature=0.0,
-                response_schema=PARTICIPATION_JSON_SCHEMA,
-                prompt_cache_key="dafeiyu:participation",
-            )
+        raw = await self.llm.chat_json(
+            [
+                {"role": "system", "content": self.config.proactive_eval_prompt},
+                {"role": "user", "content": user_payload},
+            ],
+            max_tokens=500,
+            decision=True,
+            temperature=0.0,
+            response_schema=PARTICIPATION_JSON_SCHEMA,
+            prompt_cache_key="dafeiyu:participation",
         )
-        if not isinstance(data, dict):
-            raise ValueError("invalid participation decision")
-        score, continuation = compute_participation_score(data)
-        answered = data.get("proactive_answered", False)
-        if type(answered) is not bool:
-            raise ValueError("invalid participation flags")
-        if not isinstance(data.get("reason", ""), str) or not isinstance(
-            data.get("topic", ""), str
-        ):
-            raise ValueError("invalid participation reason/topic")
-        threshold = self.speak_threshold(state, now)
-        log.info(
-            "proactive eval conversation=%s score=%.2f threshold=%.2f continuation=%.2f answered=%s",
-            conversation_id,
-            score,
-            threshold,
-            continuation,
-            answered,
-        )
-        if score < threshold:
-            reaction = str(data.get("reaction") or "").strip()
-            return None, reaction if reaction in PROACTIVE_REACTIONS else "", answered
-        reason, topic = (
-            str(data.get("reason") or "").strip(),
-            str(data.get("topic") or "").strip(),
-        )
-        if not reason or not topic:
-            raise ValueError("empty participation reason/topic")
-        if continuation >= score and continuation >= 0.5:
-            reason = "群友正在延续与你的对话，请直接接续回答：" + reason
-        return (reason, topic), "", answered
-
-    async def participation_decision(
-        self,
-        rows: list[dict],
-        state: dict,
-        *,
-        conversation_id: int | None = None,
-        now: float | None = None,
-    ) -> tuple[str, str] | None:
-        decision, _reaction, _answered = await self._decide_participation(
-            rows, state, conversation_id=conversation_id, now=now
-        )
-        return decision
+        return decide(json.loads(raw), rows, fresh_ids, self.speak_threshold(state, now))
 
     async def evaluate_proactive_speaking(
-        self, conversation_id: int, state: dict, *, allow_reaction: bool = True
-    ) -> tuple[str, str] | None:
-        revision = self.runtime.dialogue_revision.get(conversation_id, 0)
-        status = await self.conversations.evaluation_status(conversation_id)
+        self, conversation_id: int, state: dict, *, fast: bool = False, retry: bool = False
+    ) -> Evaluation | None:
+        cid = conversation_id
+        revision = self.runtime.dialogue_revision.get(cid, 0)
+        observed = self.runtime.observer_revision.get(cid, 0)
+        await self.observer.flush_observer_buffer(cid)
+        status = await self.conversations.evaluation_status(cid)
         now = time.time()
-        if now - status["last_attempt"] < self.eval_interval_sec(state, status):
+        if (
+            not fast
+            and not retry
+            and now - status["last_attempt"] < self.eval_interval_sec(state, status)
+        ):
             return None
-        rows, fresh = await self.fresh_activity(conversation_id, state, status["until_id"], now)
-        if not fresh or self.runtime.stale(conversation_id, revision):
+        until = status["until_id"]
+        if fast:
+            until = max(until, self.followups[cid].evaluated_until)
+        rows, fresh = await self.fresh_activity(cid, state, until, now)
+        if not fresh or self.runtime.stale(cid, revision) or self.runtime.observer_buffer.get(cid):
             return None
-        await self.conversations.record_evaluation(conversation_id, None, now)
-        stats = self.runtime.stats(conversation_id)
+        if fast and not any(r.get("is_observer") for r in fresh):
+            return None
+        if not fast:
+            await self.conversations.record_evaluation(cid, None, now)
+        stats = self.runtime.stats(cid)
         stats.evaluated += 1
-        stats.report(conversation_id)
+        stats.fast_evaluated += int(fast)
+        stats.report(cid)
         try:
             async with asyncio.timeout(self.config.reply_timeout_sec):
-                decision, reaction, answered = await self._decide_participation(
-                    rows,
-                    state,
-                    conversation_id=conversation_id,
-                    now=now,
-                    fresh_ids={r["id"] for r in fresh},
-                )
-            if self.runtime.stale(conversation_id, revision):
+                fresh_ids = {r["id"] for r in fresh}
+                choice = await self._decide_participation(cid, rows, state, now, fresh_ids)
+            if self.runtime.stale(cid, revision):
                 return None
-            if answered and state["last_proactive_topic"] and not state["last_proactive_answered"]:
+            if (
+                choice.answered
+                and state["last_proactive_topic"]
+                and not state["last_proactive_answered"]
+            ):
                 await self.conversations.mutate_state(
-                    conversation_id,
+                    cid,
                     lambda s: (
                         {**s, "last_proactive_answered": True}
                         if s["last_proactive_ts"] == state["last_proactive_ts"]
@@ -412,33 +422,86 @@ class AutonomousService:
                     ),
                 )
                 state["last_proactive_answered"] = True
-                stats.record_answer(conversation_id, state["last_proactive_ts"])
-            await self.conversations.record_evaluation(
-                conversation_id, max(r["id"] for r in fresh), now
+                stats.record_answer(cid, state["last_proactive_ts"])
+            metrics.info(
+                "participation conversation=%d fast=%s action=%s audience=%s continuation=%.2f",
+                cid,
+                fast,
+                choice.action,
+                choice.addressed_to,
+                choice.continuation,
             )
-            if (
-                decision is None
-                and reaction
-                and allow_reaction
-                and fresh[-1].get("is_observer")
-                and not self.runtime.stale(conversation_id, revision)
+            if fast:
+                self.followups[cid].evaluated_until = max(fresh_ids)
+            if fast and not choice.fast_match(
+                self.config.followup_threshold,
+                fresh_ids,
+                state["last_reply_ts"] + self.config.followup_window_sec,
             ):
-                target_mid = str(fresh[-1].get("source_message_id") or "").strip()
-                if target_mid:
-                    self.runtime.spawn(self._react_quietly(target_mid, reaction))
-            return decision
+                # Leave ambient topics eligible for normal tick scoring and cooldown.
+                return None
+            await self.conversations.record_evaluation(cid, max(fresh_ids), now)
+            if choice.action == "reaction":
+                target = choice.targets[-1]
+                if (
+                    target["id"] in fresh_ids
+                    and target.get("is_observer")
+                    and not self.runtime.stale(cid, revision)
+                    and observed == self.runtime.observer_revision.get(cid, 0)
+                ):
+                    await self._react_quietly(target.get("source_message_id"), choice.reaction)
+            if choice.action in ("reply", "brief"):
+                return Evaluation(choice, rows, observed)
         except Exception as exc:
             log.warning(
-                "interjection evaluation failed conversation=%d error=%s",
-                conversation_id,
-                type(exc).__name__,
+                "interjection evaluation failed conversation=%d error=%s", cid, type(exc).__name__
             )
-            return None
+        return None
+
+    async def _review_changes(self, cid: int, evaluation: Evaluation, text: str) -> str:
+        await self.observer.flush_observer_buffer(cid)
+        rows = await self.messages.recent_messages(cid, limit=15)
+        latest = evaluation.rows[-1]["id"]
+        target_ids = {r["id"] for r in evaluation.choice.targets}
+        if self.runtime.observer_buffer.get(cid) or not target_ids.issubset(r["id"] for r in rows):
+            return "drop"
+        await self._annotate(cid, rows)
+        additions = [r["line"] for r in rows if r["id"] > latest]
+        if not additions:
+            return "keep"
+        payload = {
+            "目标": [r["line"] for r in rows if r["id"] in target_ids],
+            "草稿": text,
+            "新增": additions,
+        }
+        raw = await self.llm.chat_json(
+            [
+                {"role": "system", "content": self.config.proactive_review_prompt},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ],
+            max_tokens=60,
+            decision=True,
+            temperature=0.0,
+            response_schema={
+                "type": "object",
+                "properties": {"action": {"type": "string", "enum": ["keep", "drop", "retry"]}},
+                "required": ["action"],
+            },
+        )
+        return json.loads(raw)["action"]
 
     async def _prepare_interjection(
-        self, cid: int, trigger: str
+        self, cid: int, trigger: str, *, choice: Participation | None = None
     ) -> tuple[GeneratedReply, frozenset[str]]:
-        rows = await self.messages.recent_messages(cid, limit=10)
+        if choice:
+            rows = []
+            for r in choice.targets:
+                if r.get("parent"):
+                    rows.append(r["parent"])
+                rows.append(r)
+            trigger += f"\n参与方式：{choice.action}"
+        else:
+            rows = await self.messages.recent_messages(cid, limit=10)
         query, subjects = self._recent_query_and_subjects(rows)
         async with asyncio.timeout(self.config.reply_timeout_sec):
             return await self.prepare_reply(
@@ -447,6 +510,7 @@ class AutonomousService:
                 query or trigger,
                 max_tokens=self.config.reply_max_tokens,
                 subject_ids=subjects,
+                targets=choice.targets if choice else None,
             )
 
     async def _send_interjection(self, cid, chat_id, topic, reply, ids):
@@ -467,44 +531,109 @@ class AutonomousService:
             reply, ids = await self._prepare_interjection(conversation_id, trigger)
             return await self._send_interjection(conversation_id, chat_id, topic, reply, ids)
 
-    async def maybe_interject(self, conversation_id: int, chat_id: str) -> bool:
+    def _gap_blocked(self, cid: int, state: dict, fast: bool) -> bool:
+        now = time.time()
+        if self.state_domain.is_weekend_rest(now):
+            return True
+        if not fast:
+            return self.min_gap_remaining(state, now) > 0
+        batch = self.followups.setdefault(cid, Followup())
+        batch.sent = [ts for ts in batch.sent if now - ts < self.config.followup_window_sec]
+        return (
+            len(batch.sent) >= self.config.followup_limit
+            or now - max(state["last_proactive_ts"], state["last_reply_ts"])
+            < self.config.followup_min_gap_sec
+        )
+
+    async def maybe_interject(
+        self, conversation_id: int, chat_id: str, *, fast: bool = False
+    ) -> bool:
         cid = conversation_id
         lock = self.runtime.chat_lock(cid)
         revision = self.runtime.dialogue_revision.get(cid, 0)
         if lock.locked() or self.runtime.stale(cid, revision):
             return False
-        handled, sent = await self.scheduled.maybe_publish(cid, chat_id)
-        if handled:
-            return sent
-        state = await self.conversations.load_conversation_state(cid)
-        now = time.time()
-        if (
-            lock.locked()
-            or self.runtime.stale(cid, revision)
-            or self.state_domain.is_weekend_rest(now)
-            or self.min_gap_remaining(state, now) > 0
-        ):
-            return False
-        evaluation = await self.evaluate_proactive_speaking(cid, state)
-        if not evaluation or lock.locked() or self.runtime.stale(cid, revision):
-            return False
-        trigger, topic = evaluation
-        reply, ids = await self._prepare_interjection(cid, trigger)
-        async with lock:
-            current = await self.conversations.load_conversation_state(cid)
-            now = time.time()
-            if (
-                self.runtime.stale(cid, revision)
-                or self.state_domain.is_weekend_rest(now)
-                or self.min_gap_remaining(current, now) > 0
-            ):
+        if not fast:
+            handled, sent = await self.scheduled.maybe_publish(cid, chat_id)
+            if handled:
+                return sent
+            pending = self.followups.get(cid)
+            if pending and pending.first is not None:
                 return False
-            _, sent_state = await self._send_interjection(cid, chat_id, topic, reply, ids)
-            stats = self.runtime.stats(cid)
-            stats.sent += 1
-            stats.pending_ts = sent_state["last_proactive_ts"]
-            stats.report(cid)
-            return True
+        gate = self.evaluation_locks.setdefault(cid, asyncio.Lock())
+        if gate.locked() and not fast:
+            return False
+        async with gate:
+            for attempt in range(2):
+                state = await self.conversations.load_conversation_state(cid)
+                if (
+                    lock.locked()
+                    or self.runtime.stale(cid, revision)
+                    or self._gap_blocked(cid, state, fast)
+                ):
+                    return False
+                evaluation = await self.evaluate_proactive_speaking(
+                    cid, state, fast=fast, retry=bool(attempt)
+                )
+                if not evaluation or lock.locked() or self.runtime.stale(cid, revision):
+                    return False
+                choice = evaluation.choice
+                reply, ids = await self._prepare_interjection(cid, choice.reason, choice=choice)
+                if self.runtime.stale(cid, revision):
+                    metrics.info("interjection dropped conversation=%d reason=direct", cid)
+                    return False
+                if choice.action == "brief" and (len(reply.text) > 12 or "\n" in reply.text):
+                    metrics.info("interjection dropped conversation=%d reason=brief_length", cid)
+                    return False
+                if not allowed_echo(reply.text, evaluation.rows):
+                    metrics.info("interjection dropped conversation=%d reason=echo", cid)
+                    return False
+                observed = self.runtime.observer_revision.get(cid, 0)
+                if observed != evaluation.observed:
+                    if attempt:
+                        return False
+                    try:
+                        async with asyncio.timeout(self.config.reply_timeout_sec):
+                            action = await self._review_changes(cid, evaluation, reply.text)
+                    except Exception as exc:
+                        log.warning(
+                            "interjection review failed conversation=%d error=%s",
+                            cid,
+                            type(exc).__name__,
+                        )
+                        return False
+                    metrics.info("interjection review conversation=%d action=%s", cid, action)
+                    if action == "retry":
+                        continue
+                    if action != "keep":
+                        return False
+                async with lock:
+                    current = await self.conversations.load_conversation_state(cid)
+                    if (
+                        self.runtime.stale(cid, revision)
+                        or observed != self.runtime.observer_revision.get(cid, 0)
+                        or self._gap_blocked(cid, current, fast)
+                    ):
+                        return False
+                    _, sent_state = await self._send_interjection(
+                        cid, chat_id, choice.topic, reply, ids
+                    )
+                    stats = self.runtime.stats(cid)
+                    stats.sent += 1
+                    stats.pending_ts = sent_state["last_proactive_ts"]
+                    if fast:
+                        batch = self.followups[cid]
+                        batch.sent.append(stats.pending_ts)
+                        stats.fast_sent += 1
+                        metrics.info(
+                            "followup conversation=%d elapsed_ms=%d recent=%d",
+                            cid,
+                            1000 * (time.time() - choice.targets[-1]["ts"]),
+                            len(batch.sent),
+                        )
+                    stats.report(cid)
+                    return True
+        return False
 
     async def tick_conversation(
         self,

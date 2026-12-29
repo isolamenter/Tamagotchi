@@ -303,7 +303,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             participation_eval(open_topic=0.8, reason="能接梗", topic="同一话题")
         )
         result = await self.c.services.autonomous.evaluate_proactive_speaking(self.cid, state)
-        self.assertEqual(result, ("能接梗", "同一话题"))
+        self.assertEqual((result.choice.reason, result.choice.topic), ("能接梗", "同一话题"))
         self.assertTrue(self.c.llm.call_options[-1]["decision"])
         self.assertIn("刚说过", self.c.llm.calls[-1][-1]["content"])
         state.update(last_proactive_topic="同一话题", last_proactive_answered=False)

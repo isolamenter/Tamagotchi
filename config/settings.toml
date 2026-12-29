@@ -65,13 +65,20 @@ embedding_batch_size = 50
 init_timeout_sec = 30
 
 [autonomous]
-# 心跳间隔（秒）——主动插话统一按 tick 判定，无新消息不调模型
+# 普通插话心跳间隔（秒），无新消息不调模型
 tick_interval_sec = 60
+# 最近互动快速续接，时间单位为秒。明确引用可在窗口外触发判断。
+followup_window_sec = 90
+followup_debounce_sec = 2
+followup_max_wait_sec = 6
+followup_min_gap_sec = 5
+followup_threshold = 0.85
+followup_limit = 3
 # 软冷却回落窗口（秒）——刚说过话时门槛抬高，10 分钟内线性回落到常规门槛
 cooldown_sec = 600
 # 若前次主动发言无人响应，软冷却回落窗口拉长到 30 分钟（1800 秒）
 unanswered_cooldown_sec = 1800
-# 任意回复或主动发言后的防连珠炮硬下限（秒）
+# 普通插话防连珠炮硬下限（秒）
 min_interject_gap_sec = 30.0
 # 常规开口门槛（0~1）与刚说完话时的最高门槛（0~1，仅高分续接可连续接话）
 base_threshold = 0.55

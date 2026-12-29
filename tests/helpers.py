@@ -86,6 +86,10 @@ def participation_eval(
     bot_relevance=0.0,
     open_topic=0.0,
     other_directed=0.0,
+    targets=("M1",),
+    audience=None,
+    action=None,
+    topic_state="ongoing",
     reason="",
     topic="",
     reaction="",
@@ -93,6 +97,10 @@ def participation_eval(
 ):
     return json.dumps(
         dict(
+            target_message_ids=list(targets),
+            addressed_to=audience or ("bot" if continuation else "group"),
+            participation=action or ("reaction" if reaction else "reply"),
+            topic_state=topic_state,
             continuation=continuation,
             bot_relevance=bot_relevance,
             open_topic=open_topic,

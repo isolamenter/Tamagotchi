@@ -129,10 +129,8 @@ class DailySchedulingTests(unittest.IsolatedAsyncioTestCase):
             participation_eval(open_topic=0.8, reason="新内容", topic="同词不同语义")
         )
         with patch("dafeiyu.services.autonomous_service.time.time", return_value=now):
-            self.assertEqual(
-                await self.auto.evaluate_proactive_speaking(self.cid, state),
-                ("新内容", "同词不同语义"),
-            )
+            result = await self.auto.evaluate_proactive_speaking(self.cid, state)
+            self.assertEqual((result.choice.reason, result.choice.topic), ("新内容", "同词不同语义"))
         self.assertIn("语义重复", self.c.llm.calls[-1][-1]["content"])
 
     async def test_ordinary_interjection_allowed_at_night_and_early_morning(self):

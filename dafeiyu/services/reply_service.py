@@ -14,6 +14,7 @@ from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
 from dafeiyu.repositories.system_repo import SystemRepository
 from dafeiyu.runtime import RuntimeState, metrics
+from dafeiyu.services.autonomous_service import AutonomousService
 from dafeiyu.services.delivery import DeliveryService
 from dafeiyu.services.incoming import IncomingMessage, IncomingService
 from dafeiyu.services.memory_service import MemoryService
@@ -39,7 +40,9 @@ class ReplyService:
         delivery: DeliveryService,
         llm: LLMClient,
         style: StyleService,
+        autonomous: AutonomousService,
     ):
+        self.autonomous = autonomous
         self.config, self.runtime, self.context = config, runtime, context
         self.conversations, self.messages, self.system = conversations, messages, system
         self.memory, self.observer, self.incoming = memory, observer, incoming
@@ -263,13 +266,16 @@ class ReplyService:
                     "evidence_text": message.evidence_text,
                 }
             )
+            self.runtime.remember_parent(conversation_id, message.message_id, message.parent_id)
+            await self.autonomous.on_observed(conversation_id, message.chat_id, message.parent_id)
             if (
-                len(self.runtime.observer_buffer[conversation_id])
+                len(self.runtime.observer_buffer.get(conversation_id, ()))
                 >= self.config.observer_flush_max_count
             ):
                 await self.observer.flush_observer_buffer(conversation_id)
             return
         conversation_id = await self.conversations.get_or_create_conversation(message.chat_id)
+        self.runtime.remember_parent(conversation_id, message.message_id, message.parent_id)
         self.runtime.advance_dialogue(conversation_id)
         self.runtime.queued_at.setdefault(conversation_id, time.monotonic())
         self.runtime.chat_pending_messages.setdefault(conversation_id, []).append(message)

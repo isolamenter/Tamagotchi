@@ -58,6 +58,7 @@ class AppConfig:
     autonomous_json_output_prompt: str
     web_search_prompt: str
     proactive_eval_prompt: str
+    proactive_review_prompt: str
     proactive_prompt: str
     scheduled_event_prompt: str
     fallback_replies: dict
@@ -86,6 +87,12 @@ class AppConfig:
     prompt_cache_retention: str
 
     tick_interval_sec: int
+    followup_window_sec: float
+    followup_debounce_sec: float
+    followup_max_wait_sec: float
+    followup_min_gap_sec: float
+    followup_threshold: float
+    followup_limit: int
     proactive_cooldown_sec: int
     unanswered_cooldown_sec: int
     proactive_min_gap_sec: float
@@ -209,6 +216,7 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         json_output_prompt=prompts["json_output"]["prompt"],
         autonomous_json_output_prompt=prompts["json_output"]["autonomous_prompt"],
         web_search_prompt=prompts["web_search"]["prompt"],
+        proactive_review_prompt=prompts["proactive_eval"]["review_prompt"],
         proactive_eval_prompt=prompts.get("proactive_eval", {}).get("prompt", ""),
         proactive_prompt=prompts["proactive"]["prompt"],
         scheduled_event_prompt=prompts["scheduled_event"]["prompt"],
@@ -250,6 +258,12 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         reply_reasoning_effort=str(llm_config.get("reply_reasoning_effort", "")).strip().lower(),
         decision_reasoning_effort=str(llm_config.get("decision_reasoning_effort", "")).strip().lower(),
         prompt_cache_retention=str(llm_config.get("prompt_cache_retention", "")).strip().lower(),
+        followup_window_sec=float(autonomous_config["followup_window_sec"]),
+        followup_debounce_sec=float(autonomous_config["followup_debounce_sec"]),
+        followup_max_wait_sec=float(autonomous_config["followup_max_wait_sec"]),
+        followup_min_gap_sec=float(autonomous_config["followup_min_gap_sec"]),
+        followup_threshold=float(autonomous_config["followup_threshold"]),
+        followup_limit=int(autonomous_config["followup_limit"]),
         tick_interval_sec=int(autonomous_config.get("tick_interval_sec", 60)),
         proactive_cooldown_sec=int(autonomous_config.get("cooldown_sec", 600)),
         unanswered_cooldown_sec=int(autonomous_config.get("unanswered_cooldown_sec", 1800)),
@@ -294,6 +308,17 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         )
     ):
         raise ValueError("Intervals, limits and token budgets must be positive")
+    if not (
+        0
+        <= config.followup_debounce_sec
+        <= config.followup_max_wait_sec
+        <= config.followup_window_sec
+        <= 3600
+        and 0 < config.followup_min_gap_sec <= config.followup_window_sec
+        and 0 < config.followup_threshold <= 1
+        and config.followup_limit > 0
+    ):
+        raise ValueError("invalid autonomous followup settings")
     if config.reply_debounce_sec < 0 or config.proactive_min_gap_sec < 0:
         raise ValueError("Debounce and interject gap cannot be negative")
     if not (0.0 <= config.proactive_base_threshold <= config.proactive_high_threshold <= 1.0):

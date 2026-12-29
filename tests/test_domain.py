@@ -68,12 +68,12 @@ class StyleDomainTests(unittest.TestCase):
             self.assertTrue(variants)
             self.assertEqual(example.get("source_count"), sum(weight for _text, weight in variants))
             responses.extend(text for text, _weight in variants)
-        self.assertEqual(len(self.style.examples), 100)
-        self.assertEqual(len(responses), 200)
+        self.assertEqual(len(self.style.examples), 101)
+        self.assertEqual(len(responses), 202)
         self.assertEqual(len(responses), len(set(responses)))
         self.assertEqual(
             sum(int(example["source_count"]) for example in self.style.examples),
-            200,
+            202,
         )
         excluded_as_too_specific = {
             "问问lz",
@@ -106,7 +106,7 @@ class StyleDomainTests(unittest.TestCase):
         by_type = {}
         for record in records:
             by_type[record["embedding_type"]] = by_type.get(record["embedding_type"], 0) + 1
-        self.assertEqual(by_type, {"catchphrase": 100, "example_card": 60})
+        self.assertEqual(by_type, {"catchphrase": 101, "example_card": 60})
 
     def test_persona_scenes_match_without_forcing_jokes_into_serious_topics(self):
         cases = {

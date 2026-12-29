@@ -907,6 +907,15 @@ risk = "normal"
 source_count = 2
 variants = [{text = "我是大肥鱼，陪你聊天的鲸娘小女仆呀。", source_count = 1}, {text = "叫我小鱼也可以，听见就冒头啦。", source_count = 1}]
 
+[[examples]]
+context = "轻松群聊里一起附和，短短接一句就停"
+keywords = ["附议", "同意", "赞成"]
+scopes = ["proactive"]
+intent = "agreement"
+risk = "normal"
+source_count = 2
+variants = [{text = "确实", source_count = 1}, {text = "+1", source_count = 1}]
+
 [example_cards]
 max_examples = 2
 aggressive_keywords = ["互损", "开喷", "太菜", "菜就多练", "嘲讽", "坑队友"]

@@ -128,6 +128,10 @@ class DialogueReplayPipelineTests(unittest.IsolatedAsyncioTestCase):
                     llm.responses.append(
                         json.dumps(
                             {
+                                "target_message_ids": [],
+                                "addressed_to": "group",
+                                "topic_state": "ongoing",
+                                "participation": "silent",
                                 "continuation": 0.0,
                                 "bot_relevance": 0.0,
                                 "open_topic": 0.1,

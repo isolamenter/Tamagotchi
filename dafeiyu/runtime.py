@@ -18,6 +18,8 @@ class InterjectionStats:
     evaluated: int = 0
     sent: int = 0
     answered: int = 0
+    fast_evaluated: int = 0
+    fast_sent: int = 0
     pending_ts: float | None = None
 
     def record_answer(self, cid: int, ts: float) -> None:
@@ -28,13 +30,16 @@ class InterjectionStats:
 
     def report(self, cid: int) -> None:
         metrics.info(
-            "interjections conversation=%d evaluated=%d sent=%d answered=%d send_rate=%.4f answer_rate=%.4f",
+            "interjections conversation=%d evaluated=%d sent=%d answered=%d send_rate=%.4f answer_rate=%.4f fast_evaluated=%d fast_sent=%d tick_evaluated=%d",
             cid,
             self.evaluated,
             self.sent,
             self.answered,
             self.sent / max(self.evaluated, 1),
             self.answered / max(self.sent, 1),
+            self.fast_evaluated,
+            self.fast_sent,
+            self.evaluated - self.fast_evaluated,
         )
 
 
@@ -56,6 +61,16 @@ class RuntimeState:
     observer_revision: dict[int, int] = field(default_factory=dict)
     interjections: dict[int, InterjectionStats] = field(default_factory=dict)
     queued_at: dict[int, float] = field(default_factory=dict)
+
+    parents: dict[int, dict[str, str]] = field(default_factory=dict)
+    last_bot_ts: dict[int, float] = field(default_factory=dict)
+
+    def remember_parent(self, cid: int, mid: str, parent: str) -> None:
+        if parent:
+            links = self.parents.setdefault(cid, {})
+            links[mid] = parent
+            if len(links) > 128:
+                links.pop(next(iter(links)))
 
     def stats(self, cid: int) -> InterjectionStats:
         return self.interjections.setdefault(cid, InterjectionStats())

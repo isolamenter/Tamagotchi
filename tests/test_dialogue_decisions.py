@@ -212,7 +212,7 @@ class DialogueDecisionTests(unittest.IsolatedAsyncioTestCase):
         await self.c.message_repo.append_message(
             self.cid, "user", "接着呢", sender_open_id="alice", is_observer=True, source="observer"
         )
-        self.auto.evaluate_proactive_speaking = AsyncMock(return_value=("追问", "话题"))
+        self.c.llm.responses.append(participation_eval(continuation=1, reason="追问", topic="话题"))
         original = self.auto.prepare_reply
 
         async def interrupted(*args, **kwargs):

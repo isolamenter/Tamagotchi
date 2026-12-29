@@ -27,17 +27,18 @@ from dafeiyu.domain.consolidation import validate_result  # noqa: E402
 from dafeiyu.domain.conversation import ConversationContext  # noqa: E402
 from dafeiyu.domain.meme import MEME_SELECTION_SCHEMA  # noqa: E402
 from dafeiyu.domain.memory import MemoryDomain  # noqa: E402
+from dafeiyu.domain.participation import (  # noqa: E402
+    PARTICIPATION_JSON_SCHEMA,
+    PROACTIVE_REACTIONS,
+    compute_participation_score,
+    decide,
+)
 from dafeiyu.domain.reply import ConversationDecision, GeneratedReply, reply_json_schema  # noqa: E402
 from dafeiyu.domain.state import StateDomain  # noqa: E402
 from dafeiyu.domain.style import StyleDomain  # noqa: E402
 from dafeiyu.integrations.llm_client import LLMClient  # noqa: E402
 from dafeiyu.repositories.identity_repo import IdentityRepository  # noqa: E402
 from dafeiyu.repositories.sqlite import Database  # noqa: E402
-from dafeiyu.services.autonomous_service import (  # noqa: E402
-    PARTICIPATION_JSON_SCHEMA,
-    PROACTIVE_REACTIONS,
-    compute_participation_score,
-)
 from evals.review import DEFAULT_CASES, validate_cases  # noqa: E402
 
 _MARKDOWN_RE = re.compile(r"(^|\n)\s*(#{1,6}\s|[-*]\s)|\*\*[^*\n]+\*\*")
@@ -264,6 +265,8 @@ async def run_proactive_case(
             )
         else:
             lines.append(f"[较早消息] {config.character_name}: {turn['text']}")
+    rows = [{"id": i, "role": turn["role"]} for i, turn in enumerate(case["turns"])]
+    lines = [f"[M{len(rows) - i}] {line}" for i, line in enumerate(lines)]
     clock = state_domain.format_local_clock(now)
     user_payload = (
         f"当前时间：{clock}\n"
@@ -278,7 +281,7 @@ async def run_proactive_case(
             {"role": "system", "content": config.proactive_eval_prompt},
             {"role": "user", "content": user_payload},
         ],
-        max_tokens=350,
+        max_tokens=500,
         decision=True,
         temperature=0.3,
         response_schema=PARTICIPATION_JSON_SCHEMA,
@@ -295,7 +298,8 @@ async def run_proactive_case(
             data = {}
             raise ValueError("expected an object")
         score, _ = compute_participation_score(data)
-        should_speak = score >= config.proactive_base_threshold
+        decision = decide(data, rows, {len(rows) - 1}, config.proactive_base_threshold)
+        should_speak = decision.action in ("brief", "reply")
         if should_speak != case["expected"]["should_speak"]:
             checks.append(
                 f"should_speak={should_speak} (score={score:.2f}) expected={case['expected']['should_speak']}"
