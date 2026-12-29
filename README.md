@@ -25,8 +25,8 @@ uv sync --frozen --python 3.11
 - **飞书凭据**：`FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_VERIFICATION_TOKEN`；启用加密回调时再填 `FEISHU_ENCRYPT_KEY`。
 - **模型分工**：`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`CHAT_MODEL`、`DECISION_MODEL`、`EMBED_MODEL`（`IMAGE_MODEL` 和 `LONG_TERM_MODEL` 可空）。
   - `DECISION_MODEL`：负责每轮直接回复的统一决策（人物范围、意图、回复模式、记忆检索、联网搜索门控、主动话题回应）、群聊参与判断和过时复核、梗图选择与审核、以及常规上下文压缩。
-  - `CHAT_MODEL`：负责正常对话回复、每日身份/个人信息整理与日记草稿、主动插话与梦境正文生成。
-  - `LONG_TERM_MODEL` 只用于独立的群聊反思。设置为 `gpt-6.2-sol` 后，默认每天 19:00 后处理各群新增互动，会产生额外模型费用。留空或关闭 `[reflection].enabled` 可停用，`use_in_chat=false` 只生成内部版本，不用于聊天。设置变更后重启生效。
+  - `CHAT_MODEL` 负责对话、主动插话、日记和梦境写作。默认模式下也整理每日身份和个人信息。
+  - `LONG_TERM_MODEL` 默认只用于独立的群聊反思，也可显式启用下文的每日联动。设置为 `gpt-6.2-sol` 后，默认每天 19:00 后处理各群新增互动，会产生额外模型费用。留空或关闭 `[reflection].enabled` 可停用，`use_in_chat=false` 只生成内部版本，不用于聊天。设置变更后重启生效。
 - **管理与存储**：`GM_TOKEN` 为空时禁用管理 API；`STATE_DB` 指向新文件或已迁移的 schema-3 数据库（父目录须存在，运行时不会自动升级 schema 1/2 旧库）。
 
 没有 uv 时，生产可在 Python 3.11 虚拟环境中安装 `python -m pip install -r requirements.txt`，开发可安装 `requirements-dev.txt`。
@@ -51,7 +51,17 @@ uv run --frozen python -m uvicorn dafeiyu.app:create_app --factory --env-file .e
 
 - **群聊直接回复**：仅处理群聊 `@` 消息，忽略 `p2p` 私聊。每批直接消息并行执行一次 `DECISION_MODEL` 统一决策与风格检索；仅在全局开启且 `need_web_search=true`（或决策失败回退）时为 `CHAT_MODEL` 挂载 `web_search` 工具。合格的单条直接回复在文字发送成功后，由 `DECISION_MODEL` 选图并核验原文证据。
 - **群聊旁听和无 @ 续接**。仅在已有会话内处理旁听。引用大肥鱼或她刚发言后的 90 秒内，合并连续消息后快速判断是否需要接话。普通插话仍按 60 秒周期评估，保留 30 秒最短间隔和无人回应退避。决策模型选择目标和参与方式，可以保持沉默、点表情、简短接梗或正常交流。生成期间有新旁听消息时，发送前复核草稿。
-- **每日整理与日记/梦境**：每日 19:00 后对新增人类原文（含旁听）分批整理，单次 `CHAT_MODEL` 调用同事务产出身份别名、带证据的个人记忆卡与当日日记草稿（不发消息）。梦境（默认 10:00）与日记（默认 19:00）在配置窗口内自动发布，发送前复查 `@` 冲突与发送防重状态机。
+- **默认的每日整理与日记/梦境**。每日 19:00 后对新增人类原文（含旁听）分批整理，单次 `CHAT_MODEL` 调用同事务产出身份别名、带证据的个人记忆卡与当日日记草稿（不发消息）。梦境（默认 10:00）与日记（默认 19:00）在配置窗口内自动发布，发送前复查 `@` 冲突与发送防重状态机。
+
+### 可选的每日联动
+
+默认关闭。在 `.env` 设置 `DAILY_LIFE_ENABLED=true` 可为当前环境开启联动，设为 `false` 可关闭。未设置或留空时沿用 [settings.toml](config/settings.toml) 中的 `[reflection].daily_life`。还须配置 `LONG_TERM_MODEL`，同时开启反思、`use_in_chat` 与每日整理。两项 `hour` 必须一致，默认 19 点。修改配置后重启。仅配置长期模型不会改变公开写作流程。
+
+- 当晚由长期模型按群一次整理事实、认知、作品和公开候选，长输入按段续跑。Chat 从筛过的材料中写日记，也可以放弃。次晨梦境可以独立创作，不要求日记已发送。
+- 日常对话可以接续本群共同创作。轻松、有新消息的场合，普通周期还可就一个有效愿望邀请大家参与一次。对方拒绝或没有回应就不再追问。
+- `use_in_chat=false` 保留内部反思并停止公开使用。已冻结任务保留原进度，切换模式不会让旧稿绕过发送复查。收费请求数取决于分段、重试和是否有素材，启用前应在获授权的隔离环境验证内容与账单。
+
+**群聊准入**。定时任务只处理已确认并启用的群聊。缺少类型记录的历史会话会先跳过，收到明确的群聊事件后才可确认。未启用的新群无 @ 图片不会触发下载或识图。管理 API 的群列表返回 `group_enabled`，带管理口令请求 `PATCH /gm/conversations/{conversation_id}/enabled` 并提交 `{"enabled":false}` 可停用已确认群，改为 `true` 可恢复。停用保留历史，已经开始的网络请求无法撤回。
 
 详细规则见 [聊天规格](docs/specs/conversation.md) 与 [记忆规格](docs/specs/memory.md)，可调参数以 [`config/settings.toml`](config/settings.toml) 为准。
 
@@ -114,10 +124,11 @@ uv run --frozen python -m dafeiyu.tools.reembed --help
 - [ARCHITECTURE.md](ARCHITECTURE.md)：模块职责、数据流、状态设计与架构边界。
 - [AGENTS.md](AGENTS.md)：仓库内通用的 AI Agent 开发规范（本地私有部署规范保存在被忽略的 `AGENTS.local.md`，不入 Git）。
 - [docs/specs/conversation.md](docs/specs/conversation.md)：群聊回复、联网门控、旁听、主动插话与梗图规格。
-- [docs/specs/memory.md](docs/specs/memory.md)：会话记忆、上下文压缩、每日身份整理与同批日记规格。
+- [docs/specs/memory.md](docs/specs/memory.md)：会话记忆、上下文压缩、每日身份整理、反思与公开写作规格。
 - [docs/specs/character.md](docs/specs/character.md)：角色外观、参考图与 meme/梦境视觉验收规范。
 - [docs/decisions/](docs/decisions/)：已确认的架构与数据迁移决策。
 - [docs/plans/](docs/plans/)：复杂多阶段任务的历史/待办计划文档。
+- [每日经历、长期反思、日记与梦境的联动设计](docs/plans/2026-12-29-daily-life.md)（首版已实现，默认关闭）
 
 ## 对话运行指标
 

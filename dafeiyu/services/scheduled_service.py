@@ -16,11 +16,20 @@ class ScheduledService:
     """Independent daily jobs; only final delivery holds the conversation lock."""
 
     def __init__(
-        self, config, runtime, state_domain, conversations, system, identities, autonomous
+        self,
+        config,
+        runtime,
+        state_domain,
+        conversations,
+        system,
+        identities,
+        autonomous,
+        publication,
     ):
         self.config, self.runtime, self.state_domain = config, runtime, state_domain
         self.conversations, self.system, self.identities = conversations, system, identities
         self.autonomous = autonomous
+        self.publication = publication
         self.locks: dict[tuple[int, str], asyncio.Lock] = {}
         self.dream_limit = asyncio.Semaphore(1)
 
@@ -81,21 +90,69 @@ class ScheduledService:
             await self._prepare_content(cid, event, date, job)
         return True
 
+    async def _check_publication(self, cid, kind, job):
+        guard = job.get("publication")
+        if guard and (
+            not self.config.daily_life_enabled
+            or guard["kind"] != kind
+            or guard["date"] != job["date"]
+            or not await self.publication.valid(cid, guard)
+        ):
+            # A revoked story and its image must never be detached and reused.
+            if kind == "diary":
+                await asyncio.to_thread(self.publication.repo.revoke_diary, cid, guard)
+            for key in ("text", "image_key", "image_prompt", "publication"):
+                job.pop(key, None)
+            job["status"] = "skipped"
+            await self._save(cid, kind, job)
+            raise DiaryNotReady("素材已变更或停止公开，本期不再发送")
+        if not await self.conversations.is_active_group(cid) or self.runtime.input_pending(cid):
+            raise DiaryNotReady("群聊不可用或有新消息待核对")
+
     async def _prepare_content(self, cid: int, event: dict, date: str, job: dict) -> None:
         kind = event["kind"]
+        if job["status"] == "skipped":
+            raise DiaryNotReady("今天没有可发送的内容")
+        if job.get("writing_calls") and not self.config.daily_life_enabled and not job.get("text"):
+            raise DiaryNotReady("当前写作模式已变化，请等待下一周期")
+        await self._check_publication(cid, kind, job)
         if kind == "diary":
             diary = await self.identities.diary(cid, date)
             if diary is None:
                 raise DiaryNotReady("今天的每日整理尚未产生日记，或没有合适内容")
             job.update(text=diary["text"], mode="normal", image_key="", example_ids=[])
+            if diary.get("publication"):
+                job.update(publication=diary["publication"], until_id=diary["publication"]["until"])
+                await self._check_publication(cid, kind, job)
+        elif self.config.daily_life_enabled:
+            if job.get("text") and not job.get("publication"):
+                # An unfiltered legacy dream cannot be published as a linked one.
+                raise DiaryNotReady("当前写作模式已变化，请等待下一周期")
+            if not job.get("text"):
+                now = time.time()
+                if job.get("writing_calls", 0) >= 3 or job.get("retry", 0) > now:
+                    raise DiaryNotReady("本期写作次数已用完或尚在等待重试")
+                job.update(writing_calls=job.get("writing_calls", 0) + 1, retry=now + 60)
+                await self._save(cid, kind, job)
+                draft = await self.publication.dream(cid, date)
+                if draft is None:
+                    job["status"] = "skipped"
+                    await self._save(cid, kind, job)
+                    raise DiaryNotReady("本期没有合适的梦境")
+                job.update(draft)
+                await self._save(cid, kind, job)
+                await self._check_publication(cid, kind, job)
         elif not job.get("text"):
             recent_rows = await self.autonomous.messages.recent_messages(cid, limit=30)
             human_recent = [r for r in recent_rows if r.get("role") == "user"][-10:]
-            dream_query = "\n".join(
-                (r.get("content") or "").strip()
-                for r in human_recent
-                if (r.get("content") or "").strip()
-            )[-600:] or event["instruction"]
+            dream_query = (
+                "\n".join(
+                    (r.get("content") or "").strip()
+                    for r in human_recent
+                    if (r.get("content") or "").strip()
+                )[-600:]
+                or event["instruction"]
+            )
             dream_subjects = {r["sender_open_id"] for r in human_recent if r.get("sender_open_id")}
             dream_subjects.update(
                 m["open_id"]
@@ -146,13 +203,19 @@ class ScheduledService:
             # Save the text before optional image work, including across cancellation/restart.
             await self._save(cid, kind, job)
         if kind == "dream" and not job.get("image_done"):
-            if event.get("gen_image") and self.config.card_enabled and self.config.image_model:
+            scene = job.get("image_prompt") or ("" if job.get("publication") else job["text"])
+            if (
+                scene
+                and event.get("gen_image")
+                and self.config.card_enabled
+                and self.config.image_model
+            ):
+                await self._check_publication(cid, kind, job)
 
                 async def image():
-                    content = await self.autonomous.llm.generate_image(
-                        job.get("image_prompt") or job["text"]
-                    )
+                    content = await self.autonomous.llm.generate_image(scene)
                     if content:
+                        await self._check_publication(cid, kind, job)
                         return await self.autonomous.delivery.feishu.upload_image(content)
                     return ""
 
@@ -161,6 +224,8 @@ class ScheduledService:
                         await asyncio.wait_for(image(), timeout=self.config.card_image_timeout_sec)
                         or ""
                     )
+                except DiaryNotReady:
+                    raise
                 except Exception as exc:
                     log.warning(
                         "dream image preparation failed conversation=%d error=%s",
@@ -176,13 +241,21 @@ class ScheduledService:
         # A crash after this durable guard must never cause an automatic duplicate.
         job["status"] = "sending"
         await self._save(cid, kind, job)
-        if automatic and (
-            self.runtime.chat_pending_messages.get(cid)
-            or not self._in_window(event, date, time.time())
-        ):
+        try:
+            await self._check_publication(cid, kind, job)
+        except Exception:
+            if job["status"] == "sending":
+                job["status"] = "ready"
+                await self._save(cid, kind, job)
+            raise
+        if (
+            job.get("publication") and self.state_domain.local_date_hour(time.time())[0] != date
+        ) or (automatic and not self._in_window(event, date, time.time())):
             job["status"] = "ready"
             await self._save(cid, kind, job)
             self._skip(cid, kind, "admission_changed_before_send")
+            if not automatic:
+                raise DiaryNotReady("已过期，停止发送")
             return None
         try:
             result = await self.autonomous.send_reply(
@@ -208,6 +281,8 @@ class ScheduledService:
             job["status"] = "uncertain"
             await self._save(cid, kind, job)
             raise
+        if job.get("publication"):
+            await self.publication.published(cid, job)
         job["status"] = "sent" if mark_date else "ready"
         await self._save(cid, kind, job)
         log.info(
@@ -217,6 +292,8 @@ class ScheduledService:
 
     async def speak(self, cid, chat_id, event, date, *, mark_date=True):
         """Explicit GM operation bypasses automatic admission gates, not uncertain sends."""
+        if not await self.conversations.is_active_group(cid, chat_id):
+            raise DiaryNotReady("群聊不可用")
         async with self._lock(cid, event["kind"]):
             job = await self._load(cid, event["kind"], date)
             if job["status"] in {"sending", "uncertain"}:
@@ -226,10 +303,13 @@ class ScheduledService:
             await self.autonomous.observer.flush_observer_buffer(cid)
             await self._prepare(cid, event, date, job)
             async with self.runtime.chat_lock(cid):
+                await self.autonomous.observer.flush_observer_buffer(cid)
                 return await self._deliver(cid, chat_id, event, date, job, mark_date=mark_date)
 
     async def maybe_publish(self, cid: int, chat_id: str) -> tuple[bool, bool]:
         """Returns (handled, sent); an unavailable diary leaves ordinary chat available."""
+        if not await self.conversations.is_active_group(cid, chat_id):
+            return True, False
         now = time.time()
         date, _ = self.state_domain.local_date_hour(now)
         state = await self.conversations.load_conversation_state(cid)
@@ -245,6 +325,10 @@ class ScheduledService:
             return self._skip(cid, kind, "job_busy")
         async with lock:
             job = await self._load(cid, kind, date)
+            if job["status"] == "skipped" or (
+                not job.get("text") and job.get("writing_calls", 0) >= 3
+            ):
+                return False, False
             if job["status"] in {"sending", "uncertain", "sent"}:
                 return self._skip(cid, kind, job["status"])
             diary = await self.identities.diary(cid, date) if kind == "diary" else None
@@ -293,6 +377,8 @@ class ScheduledService:
                         automatic=True,
                     )
                     return True, result is not None
+            except DiaryNotReady:
+                return self._skip(cid, kind, "publication_not_ready")
             except Exception as exc:
                 log.warning(
                     "scheduled attempt failed conversation=%d kind=%s error=%s",

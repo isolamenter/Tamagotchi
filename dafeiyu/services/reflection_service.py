@@ -7,6 +7,7 @@ import time
 from datetime import date, timedelta
 
 from dafeiyu.domain.reflection import PROMPT, Changes, Hints, apply_changes, encode
+from dafeiyu.repositories.creation_repo import group_context, record_creations
 from dafeiyu.repositories.reflection_repo import ReflectionRepository
 from dafeiyu.runtime import metrics
 
@@ -27,15 +28,15 @@ class ReflectionService:
     def enabled(self):
         return bool(self.config.long_term_model and self.config.reflection["enabled"])
 
-    def schedule(self, cid, runtime):
+    def schedule(self, cid, runtime, now=None):
         if not self.enabled:
             return
         task = self.tasks.get(cid)
         if not task or task.done():
-            self.tasks[cid] = runtime.spawn(self.run(cid))
+            self.tasks[cid] = runtime.spawn(self.run(cid, now, independent=True))
 
-    async def run(self, cid, now=None):
-        if not self.enabled:
+    async def run(self, cid, now=None, *, independent=False):
+        if not self.enabled or (self.config.daily_life_enabled and not independent):
             return False
         opts = self.config.reflection
         async with self.limit:
@@ -43,18 +44,22 @@ class ReflectionService:
             day, hour = self.state.local_date_hour(ts)
             cycle = day
             try:
+                if not await self.observer.conversation_repo.is_active_group(cid):
+                    return False
                 if hour < opts["hour"]:
                     cycle = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
                 if not await asyncio.to_thread(self.repo.pending, cid, cycle, day):
                     return False
                 await self.observer.flush_observer_buffer(cid)
-                if self.observer.runtime.observer_buffer.get(cid):
+                if self.observer.runtime.input_pending(cid):
                     return False
                 job = await asyncio.to_thread(self.repo.begin, cid, cycle, day, ts, opts)
                 if not job:
                     return False
                 started = time.monotonic()
                 prompt, payload, events, done = await asyncio.to_thread(self._prepare, cid, job)
+                if not await self.observer.conversation_repo.is_active_group(cid):
+                    return False
                 raw = await asyncio.wait_for(
                     self.llm.chat_json(
                         [
@@ -211,12 +216,21 @@ class ReflectionService:
             raise ValueError("reflection context overflow")
         return prompt, encode(payload), events, not more
 
-    async def candidates(self, cid, speakers):
+    async def candidates(self, cid, speakers, query="", *, invite=False):
         if not self.enabled or not self.config.reflection["use_in_chat"] or not speakers:
             return None
         try:
             now = time.time()
             items, updates, version = await asyncio.to_thread(self.repo.context, cid, speakers, now)
+            if self.config.daily_life_enabled:
+                extras, changes = await asyncio.to_thread(
+                    group_context, self.repo.db, cid, items, version, query, now, invite
+                )
+                if changes is None:
+                    items = [i for i in items if i["subject"]]
+                else:
+                    items = extras + items
+                    updates[""] = changes
             # Personal suggestions are never passed between speakers in a mixed batch.
             selected = []
             for item in sorted(items, key=lambda i: (i["kind"] != "boundary", not i["subject"])):
@@ -235,22 +249,43 @@ class ReflectionService:
             log.warning("reflection read failed conversation=%d error=%s", cid, type(exc).__name__)
             return None
 
-    async def record(self, cid, ids, reason):
+    async def check_version(self, cid, version):
+        if not self.enabled or not self.config.reflection["use_in_chat"]:
+            return False
+        state = await asyncio.to_thread(self.repo.current, cid)
+        return state.get("version", 0) == version
+
+    async def record(self, cid, ids, reason, *, version=None):
+        if reason == "uncertain" and not (self.enabled and self.config.reflection["use_in_chat"]):
+            raise ValueError("reflection use disabled")
+        creations = [rid for rid in ids if rid.startswith(("C", "I"))]
+        if creations:
+            if reason == "uncertain" and not self.config.daily_life_enabled:
+                raise ValueError("creation use disabled")
+            await asyncio.to_thread(
+                record_creations, self.repo.db, cid, creations, reason, time.time(), version
+            )
+            ids = [rid for rid in ids if rid not in creations]
         if ids:
             try:
-                await asyncio.to_thread(self.repo.mark, cid, ids, reason)
+                await asyncio.to_thread(self.repo.mark, cid, ids, reason, version=version)
                 metrics.info("reflection outcome conversation=%d items=%d", cid, len(ids))
             except Exception as exc:
                 log.warning(
                     "reflection mark failed conversation=%d error=%s", cid, type(exc).__name__
                 )
+                if reason == "uncertain":
+                    raise
 
     async def resolve(self, cid, hints, subjects):
-        if not hints:
+        if (
+            not hints
+            or not hints.reviewed
+            or not self.enabled
+            or not self.config.reflection["use_in_chat"]
+        ):
             return "", ()
-        for rid, mid in hints.dismissed.items():
-            await self.record(cid, [rid], {"withdrawn": mid})
-        if hints.reviewed and any(hints.updates.values()):
+        if hints.used or any(hints.updates.values()):
             try:
                 if not await asyncio.to_thread(self.repo.reviewed, cid, hints):
                     return "", ()
@@ -259,4 +294,6 @@ class ReflectionService:
                     "reflection review failed conversation=%d error=%s", cid, type(exc).__name__
                 )
                 return "", ()
+        if not self.config.daily_life_enabled and any("creation" in i for i in hints.used):
+            return "", ()
         return hints.guidance(subjects)

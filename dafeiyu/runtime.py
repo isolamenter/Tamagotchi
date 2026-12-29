@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Coroutine
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -52,6 +53,8 @@ class RuntimeState:
     observer_locks: dict[int, asyncio.Lock] = field(default_factory=dict)
     observer_buffer: dict[int, list[dict]] = field(default_factory=dict)
     chat_pending_messages: dict[int, list[dict]] = field(default_factory=dict)
+    chat_ids: dict[int, str] = field(default_factory=dict)
+    parsing_inputs: Counter[str] = field(default_factory=Counter)
     background_tasks: set[asyncio.Task] = field(default_factory=set)
     last_style_ids: dict[int, set[str]] = field(default_factory=dict)
     style_history: dict[int, deque[set[str]]] = field(default_factory=dict)
@@ -64,6 +67,27 @@ class RuntimeState:
 
     parents: dict[int, dict[str, str]] = field(default_factory=dict)
     last_bot_ts: dict[int, float] = field(default_factory=dict)
+
+    @contextmanager
+    def parsing(self, chat_id: str):
+        """Include member lookup, captioning and writes that are outside the queue."""
+        self.parsing_inputs[chat_id] += 1
+        try:
+            yield
+        finally:
+            self.parsing_inputs[chat_id] -= 1
+            if not self.parsing_inputs[chat_id]:
+                del self.parsing_inputs[chat_id]
+
+    def input_pending(self, cid: int, chat_id: str | None = None) -> bool:
+        # A publisher may already own chat_lock. Only count unpersisted inputs here.
+        flushing = self.observer_locks.get(cid)
+        return bool(
+            self.parsing_inputs.get(chat_id or self.chat_ids.get(cid, ""))
+            or self.chat_pending_messages.get(cid)
+            or self.observer_buffer.get(cid)
+            or (flushing and flushing.locked())
+        )
 
     def remember_parent(self, cid: int, mid: str, parent: str) -> None:
         if parent:

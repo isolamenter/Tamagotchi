@@ -28,10 +28,12 @@ from dafeiyu.routes import feishu, gm, health, web
 from dafeiyu.runtime import RuntimeState
 from dafeiyu.services.autonomous_service import AutonomousService
 from dafeiyu.services.consolidation_service import ConsolidationService
+from dafeiyu.services.daily_life_service import DailyLifeService
 from dafeiyu.services.delivery import DeliveryService
 from dafeiyu.services.incoming import IncomingService
 from dafeiyu.services.memory_service import MemoryService
 from dafeiyu.services.observer_service import ObserverService
+from dafeiyu.services.publication_service import PublicationService
 from dafeiyu.services.reflection_service import ReflectionService
 from dafeiyu.services.reply_service import ReplyService
 from dafeiyu.services.scheduled_service import ScheduledService
@@ -52,6 +54,8 @@ class AppServices:
     consolidation: ConsolidationService
     scheduled: ScheduledService
     reflection: ReflectionService
+    publication: PublicationService
+    daily_life: DailyLifeService
 
 
 @dataclass
@@ -95,7 +99,7 @@ def build_container(config: AppConfig) -> AppContainer:
     memory.identities = identities
     consolidation = ConsolidationService(config, runtime, state, identities, memory, llm)
     observer = ObserverService(config, runtime, messages, memory, conversations)
-    incoming = IncomingService(context, system, feishu_client, llm)
+    incoming = IncomingService(context, system, feishu_client, llm, conversations)
     reflection = ReflectionService(config, state, db, llm, observer)
     delivery = DeliveryService(
         config, runtime, conversations, messages, feishu_client, llm, reflection
@@ -115,9 +119,11 @@ def build_container(config: AppConfig) -> AppContainer:
         delivery,
         reflection,
     )
-    autonomous.consolidation = consolidation
+    publication = PublicationService(config, runtime, state, conversations, llm)
+    daily_life = DailyLifeService(config, consolidation, reflection, publication)
+    autonomous.consolidation = daily_life
     scheduled = ScheduledService(
-        config, runtime, state, conversations, system, identities, autonomous
+        config, runtime, state, conversations, system, identities, autonomous, publication
     )
     autonomous.scheduled = scheduled
     reply = ReplyService(
@@ -146,6 +152,8 @@ def build_container(config: AppConfig) -> AppContainer:
         consolidation,
         scheduled,
         reflection,
+        publication,
+        daily_life,
     )
     return AppContainer(
         config,

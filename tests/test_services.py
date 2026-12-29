@@ -603,7 +603,7 @@ class ProcessingFeedbackTests(unittest.IsolatedAsyncioTestCase):
             self.c.feishu.delete_reaction = hang
             added = asyncio.create_task(asyncio.sleep(0, result="reaction"))
             await asyncio.wait_for(
-                self.c.services.reply._clear_acknowledgement("message", added), 1
+                self.c.services.reply._clear_acknowledgement(self.cid, "message", added), 1
             )
 
     async def test_style_failure_cancels_recall_without_waiting_for_it(self):

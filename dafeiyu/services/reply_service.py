@@ -9,6 +9,7 @@ from dataclasses import replace
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext, spoken_name
 from dafeiyu.domain.reply import ConversationDecision, GeneratedReply, reply_json_schema
+from dafeiyu.integrations.feishu_client import DeliveryRejected
 from dafeiyu.integrations.llm_client import ContentBlockedError, LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
@@ -48,6 +49,10 @@ class ReplyService:
         self.memory, self.observer, self.incoming = memory, observer, incoming
         self.delivery, self.llm, self.style = delivery, llm, style
 
+    async def _require_active(self, cid: int) -> None:
+        if not await self.conversations.is_active_group(cid):
+            raise DeliveryRejected("inactive group")
+
     async def _recall(
         self,
         conversation_id: int,
@@ -73,7 +78,8 @@ class ReplyService:
             )
             speakers = {item.sender_open_id for item in items}
             reflection = self.autonomous.reflection
-            hints = await reflection.candidates(conversation_id, speakers)
+            hints = await reflection.candidates(conversation_id, speakers, query)
+            await self._require_active(conversation_id)
             decision = await self.memory.identities.decide_conversation(
                 conversation_id,
                 self.llm,
@@ -98,12 +104,18 @@ class ReplyService:
                     self.config.settings.get("memory", {}).get("identity_resolve_timeout_sec", 8)
                 ),
             )
-            if hints and not self.runtime.observer_buffer.get(conversation_id):
+            if hints and not self.runtime.input_pending(conversation_id):
                 note, intentions = await reflection.resolve(
                     conversation_id, hints, decision.subject_ids & speakers
                 )
-                decision = replace(decision, reflection=note, intentions=intentions)
+                decision = replace(
+                    decision,
+                    reflection=note,
+                    intentions=intentions,
+                    reflection_version=hints.version if note else None,
+                )
         self._timing(conversation_id, "decision", started)
+        await self._require_active(conversation_id)
         started = time.monotonic()
         if decision.need_memory:
             recall = await self.memory.build_recall_block(
@@ -152,6 +164,7 @@ class ReplyService:
         quoted_contexts = [
             await self._quoted_context(conversation_id, item.parent_id) for item in items
         ]
+        await self._require_active(conversation_id)
         # Style examples are independent of who is being discussed; recall is not.
         style_task = asyncio.create_task(
             self.style.render_examples_block(
@@ -228,6 +241,7 @@ class ReplyService:
             )
         if example := self.context.long_reply_example(decision):
             messages.append({"role": "system", "content": example})
+        await self._require_active(conversation_id)
         started = time.monotonic()
         content = await self.llm.chat_json(
             messages,
@@ -243,6 +257,7 @@ class ReplyService:
             GeneratedReply.parse(content, decision.intentions),
             example_ids=frozenset(example_ids),
             proactive_answered=decision.proactive_answered,
+            reflection_version=decision.reflection_version,
         )
         log.info(
             "reply generated conversation=%d mode=%s chars=%d",
@@ -253,14 +268,18 @@ class ReplyService:
         return reply
 
     async def handle_message_event(self, event: dict) -> None:
-        message = await self.incoming.parse(event)
-        if message is None:
+        envelope = event.get("message") if isinstance(event, dict) else None
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("chat_id"), str):
             return
+        with self.runtime.parsing(envelope["chat_id"]):
+            message = await self.incoming.parse(event)
+            if message is None:
+                return
+            conversation_id = message.conversation_id
+            if not await self.conversations.is_active_group(conversation_id, message.chat_id):
+                return
         if not message.direct:
             if message.fallback:
-                return
-            conversation_id = await self.conversations.find_conversation(message.chat_id)
-            if conversation_id is None:
                 return
             self.runtime.observer_revision[conversation_id] = (
                 self.runtime.observer_revision.get(conversation_id, 0) + 1
@@ -272,6 +291,7 @@ class ReplyService:
                     "open_id": message.sender_open_id,
                     "ts": message.sent_at,
                     "source_message_id": message.message_id,
+                    "parent_id": message.parent_id,
                     "mentions": message.mentions,
                     "content_kind": message.content_kind,
                     "evidence_text": message.evidence_text,
@@ -285,7 +305,6 @@ class ReplyService:
             ):
                 await self.observer.flush_observer_buffer(conversation_id)
             return
-        conversation_id = await self.conversations.get_or_create_conversation(message.chat_id)
         self.runtime.remember_parent(conversation_id, message.message_id, message.parent_id)
         self.runtime.advance_dialogue(conversation_id)
         self.runtime.queued_at.setdefault(conversation_id, time.monotonic())
@@ -298,10 +317,12 @@ class ReplyService:
                 # A follow-up arriving during a short greeting restores the usual batch window.
                 if len(pending) > 1 and delay < self.config.reply_debounce_sec:
                     await asyncio.sleep(self.config.reply_debounce_sec - delay)
+                active = await self.conversations.is_active_group(conversation_id)
                 queued = self.runtime.queued_at.pop(conversation_id)
                 self._timing(conversation_id, "queue", queued)
                 items = self.runtime.chat_pending_messages.pop(conversation_id, [])
-                await self.observer.flush_observer_buffer(conversation_id)
+                if not active:
+                    continue
                 await self._reply_batch(conversation_id, items)
                 self._timing(conversation_id, "total", queued)
 
@@ -337,9 +358,9 @@ class ReplyService:
             log.warning("processing reaction unavailable: %s", type(exc).__name__)
             return ""
 
-    async def _clear_acknowledgement(self, message_id: str, task: asyncio.Task) -> None:
+    async def _clear_acknowledgement(self, cid: int, message_id: str, task: asyncio.Task) -> None:
         reaction_id = await task
-        if not reaction_id:
+        if not reaction_id or not await self.conversations.is_active_group(cid):
             return
         try:
             async with asyncio.timeout(REACTION_TIMEOUT_SEC):
@@ -359,27 +380,30 @@ class ReplyService:
         finally:
             # Cleanup is tracked for shutdown but must not hold the conversation lock.
             for mid, task in acks:
-                self.runtime.spawn(self._clear_acknowledgement(mid, task))
+                self.runtime.spawn(self._clear_acknowledgement(conversation_id, mid, task))
 
     async def _reply_batch_inner(self, conversation_id: int, items: list[IncomingMessage]) -> None:
         current_ids = set()
-        for item in items:
-            if item.text:
-                current_ids.add(
-                    await self.messages.append_message(
-                        conversation_id,
-                        "user",
-                        item.text,
-                        sender_name=item.sender_name,
-                        sender_open_id=item.sender_open_id,
-                        source_message_id=item.message_id,
-                        mentions=item.mentions,
-                        ts=item.sent_at or None,
-                        content_kind=item.content_kind,
-                        evidence_text=item.evidence_text,
-                    )
-                )
         last = items[-1]
+        with self.runtime.parsing(last.chat_id):
+            await self.observer.flush_observer_buffer(conversation_id)
+            for item in items:
+                if item.text:
+                    current_ids.add(
+                        await self.messages.append_message(
+                            conversation_id,
+                            "user",
+                            item.text,
+                            sender_name=item.sender_name,
+                            sender_open_id=item.sender_open_id,
+                            source_message_id=item.message_id,
+                            parent_id=item.parent_id,
+                            mentions=item.mentions,
+                            ts=item.sent_at or None,
+                            content_kind=item.content_kind,
+                            evidence_text=item.evidence_text,
+                        )
+                    )
         valid = [item for item in items if not item.fallback]
         generated = False
         if valid:
@@ -387,6 +411,8 @@ class ReplyService:
                 async with asyncio.timeout(self.config.reply_timeout_sec):
                     reply = await self.generate(conversation_id, valid, current_ids)
                     generated = True
+            except DeliveryRejected:
+                return
             except Exception as exc:
                 reason = ""
                 if isinstance(exc, json.JSONDecodeError):
@@ -423,6 +449,7 @@ class ReplyService:
                 proactive_answered=reply.proactive_answered,
                 example_ids=reply.example_ids,
                 used_intentions=reply.used_intentions,
+                reflection_version=reply.reflection_version,
             )
             self._timing(conversation_id, "delivery", started)
         except Exception as exc:

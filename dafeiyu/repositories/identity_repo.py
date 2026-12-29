@@ -30,6 +30,7 @@ class IdentityRepository:
         retry: float,
         *,
         initial_lookback_days: int = 0,
+        resume_since: float | None = None,
     ):
         def write():
             with self.db.connect() as conn:
@@ -43,8 +44,14 @@ class IdentityRepository:
                         "SELECT * FROM consolidation_state WHERE conversation_id=?", (cid,)
                     ).fetchone()
                 )
+                if resume_since is not None:
+                    if state["target_id"] <= state["until_id"]:
+                        return None
+                    if state["last_attempt"] < resume_since:
+                        state["calls_today"] = 0
                 if (
-                    initial_lookback_days > 0
+                    resume_since is None
+                    and initial_lookback_days > 0
                     and state["until_id"] == 0
                     and state["last_success"] == 0
                 ):
@@ -58,7 +65,7 @@ class IdentityRepository:
                             "UPDATE consolidation_state SET until_id=? WHERE conversation_id=?",
                             (cutoff_id, cid),
                         )
-                if state["run_date"] != date:
+                if resume_since is None and state["run_date"] != date:
                     state.update(
                         run_date=date,
                         calls_today=0,
@@ -79,7 +86,7 @@ class IdentityRepository:
                 conn.execute(
                     "UPDATE consolidation_state SET run_date=?,target_id=?,calls_today=?,last_attempt=?,last_error='' "
                     "WHERE conversation_id=?",
-                    (date, state["target_id"], state["calls_today"] + 1, now, cid),
+                    (state["run_date"], state["target_id"], state["calls_today"] + 1, now, cid),
                 )
                 return state
 
@@ -173,6 +180,129 @@ class IdentityRepository:
 
         return await asyncio.to_thread(read)
 
+    @staticmethod
+    def write_facts(conn, cid, aliases, cards, now, *, frozen):
+        """Write evidence on the caller's transaction. Progress and publication belong to it."""
+        for alias in aliases:
+            conn.execute(
+                "INSERT OR IGNORE INTO identity_aliases(conversation_id,subject_open_id,alias,status,evidence,created_at,source_until_id) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    cid,
+                    alias["subject_id"],
+                    alias["alias"],
+                    alias["status"],
+                    json.dumps(alias["evidence"], ensure_ascii=False),
+                    now,
+                    max(e["message_id"] for e in alias["evidence"]),
+                ),
+            )
+        inserted = []
+        for card in cards:
+            supersedes = card.get("supersedes", [])
+            ttl_days = int(card.get("ttl_days") or 0)
+            evidence_ts = max(e["ts"] for e in card["evidence"])
+            if ttl_days > 0:
+                card_expiry = evidence_ts + ttl_days * 86400
+            elif card.get("profile_category") == "current_event":
+                card_expiry = evidence_ts + 30 * 86400
+            else:
+                card_expiry = None
+            if card.get("profile_key"):
+                active = conn.execute(
+                    "SELECT id,what,confidence,profile_category,expires_at,evidence,reporter_ids,source_until_id FROM memories WHERE conversation_id=? AND subject_ids=? AND profile_key=? AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at>?)",
+                    (cid, json.dumps(card["subject_ids"]), card["profile_key"], now),
+                ).fetchall()
+                identical = next(
+                    (
+                        r
+                        for r in active
+                        if r["what"] == card["what"]
+                        and r["confidence"] == card.get("confidence", "uncertain")
+                    ),
+                    None,
+                )
+                if identical is not None and not supersedes:
+                    if (
+                        card_expiry is not None
+                        and identical["expires_at"] is not None
+                        and card_expiry > identical["expires_at"]
+                    ):
+                        refs = json.loads(identical["evidence"])
+                        refs.extend(e for e in card["evidence"] if e not in refs)
+                        reporters = sorted(
+                            set(json.loads(identical["reporter_ids"])) | set(card["reporter_ids"])
+                        )
+                        conn.execute(
+                            "UPDATE memories SET expires_at=?,evidence=?,reporter_ids=?,source_until_id=? WHERE id=?",
+                            (
+                                card_expiry,
+                                json.dumps(refs, ensure_ascii=False),
+                                json.dumps(reporters),
+                                max(
+                                    identical["source_until_id"],
+                                    max(e["message_id"] for e in card["evidence"]),
+                                ),
+                                identical["id"],
+                            ),
+                        )
+                    continue  # Same claim retains its ID and embedding.
+                if any(r["id"] not in supersedes for r in active) and not supersedes:
+                    # A hidden/conflicting key is not permission to overwrite. Keep a pending claim,
+                    # with its evidence, instead of blocking unrelated events indefinitely.
+                    card = {**card, "confidence": "uncertain", "kind": "hearsay"}
+                count = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE conversation_id=? AND subject_ids=? AND profile_key!='' "
+                    "AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at>?)",
+                    (cid, json.dumps(card["subject_ids"]), now),
+                ).fetchone()[0]
+                if count >= 64 and not supersedes:
+                    card = {
+                        **card,
+                        "profile_key": "",
+                        "profile_category": "",
+                        "confidence": "uncertain",
+                        "kind": "hearsay",
+                    }
+            cur = conn.execute(
+                "INSERT INTO memories(conversation_id,kind,when_text,who,what,vibe,hooks,created_at,source_until_id,"
+                "subject_ids,reporter_ids,evidence,origin,profile_key,profile_category,confidence,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'daily',?,?,?,?)",
+                (
+                    cid,
+                    card["kind"],
+                    card.get("when", ""),
+                    card.get("who", ""),
+                    card["what"],
+                    card.get("vibe", ""),
+                    card.get("hooks", ""),
+                    now,
+                    max(e["message_id"] for e in card["evidence"]),
+                    json.dumps(card["subject_ids"]),
+                    json.dumps(card["reporter_ids"]),
+                    json.dumps(card["evidence"], ensure_ascii=False),
+                    card.get("profile_key", ""),
+                    card.get("profile_category", ""),
+                    card.get("confidence", "uncertain"),
+                    card_expiry,
+                ),
+            )
+            for old_id in supersedes:
+                updated = conn.execute(
+                    "UPDATE memories SET superseded_by=? WHERE id=? AND conversation_id=? AND subject_ids=? AND profile_key=? AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at>?)",
+                    (
+                        cur.lastrowid,
+                        old_id,
+                        cid,
+                        json.dumps(card["subject_ids"]),
+                        card["profile_key"],
+                        frozen,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("stale or cross-subject supersession")
+            inserted.append((cur.lastrowid, card))
+        return inserted
+
     async def commit(
         self,
         cid: int,
@@ -199,124 +329,7 @@ class IdentityRepository:
                     raise ValueError("stale consolidation snapshot")
                 if until < state["until_id"] or until > state["target_id"]:
                     raise ValueError("invalid consolidation checkpoint")
-                for alias in aliases:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO identity_aliases(conversation_id,subject_open_id,alias,status,evidence,created_at,source_until_id) "
-                        "VALUES(?,?,?,?,?,?,?)",
-                        (
-                            cid,
-                            alias["subject_id"],
-                            alias["alias"],
-                            alias["status"],
-                            json.dumps(alias["evidence"], ensure_ascii=False),
-                            now,
-                            max(e["message_id"] for e in alias["evidence"]),
-                        ),
-                    )
-                inserted = []
-                for card in cards:
-                    supersedes = card.get("supersedes", [])
-                    ttl_days = int(card.get("ttl_days") or 0)
-                    evidence_ts = max(e["ts"] for e in card["evidence"])
-                    if ttl_days > 0:
-                        card_expiry = evidence_ts + ttl_days * 86400
-                    elif card.get("profile_category") == "current_event":
-                        card_expiry = evidence_ts + 30 * 86400
-                    else:
-                        card_expiry = None
-                    if card.get("profile_key"):
-                        active = conn.execute(
-                            "SELECT id,what,confidence,profile_category,expires_at,evidence,reporter_ids,source_until_id FROM memories WHERE conversation_id=? AND subject_ids=? AND profile_key=? AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at>?)",
-                            (cid, json.dumps(card["subject_ids"]), card["profile_key"], now),
-                        ).fetchall()
-                        identical = next(
-                            (
-                                r
-                                for r in active
-                                if r["what"] == card["what"]
-                                and r["confidence"] == card.get("confidence", "uncertain")
-                            ),
-                            None,
-                        )
-                        if identical is not None and not supersedes:
-                            if (
-                                card_expiry is not None
-                                and identical["expires_at"] is not None
-                                and card_expiry > identical["expires_at"]
-                            ):
-                                refs = json.loads(identical["evidence"])
-                                refs.extend(e for e in card["evidence"] if e not in refs)
-                                reporters = sorted(
-                                    set(json.loads(identical["reporter_ids"]))
-                                    | set(card["reporter_ids"])
-                                )
-                                conn.execute(
-                                    "UPDATE memories SET expires_at=?,evidence=?,reporter_ids=?,source_until_id=? WHERE id=?",
-                                    (
-                                        card_expiry,
-                                        json.dumps(refs, ensure_ascii=False),
-                                        json.dumps(reporters),
-                                        max(
-                                            identical["source_until_id"],
-                                            max(e["message_id"] for e in card["evidence"]),
-                                        ),
-                                        identical["id"],
-                                    ),
-                                )
-                            continue  # Same claim retains its ID and embedding.
-                        if any(r["id"] not in supersedes for r in active) and not supersedes:
-                            # A hidden/conflicting key is not permission to overwrite. Keep a pending claim,
-                            # with its evidence, instead of blocking unrelated events indefinitely.
-                            card = {**card, "confidence": "uncertain", "kind": "hearsay"}
-                        count = conn.execute(
-                            "SELECT COUNT(*) FROM memories WHERE conversation_id=? AND subject_ids=? AND profile_key!='' "
-                            "AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at>?)",
-                            (cid, json.dumps(card["subject_ids"]), now),
-                        ).fetchone()[0]
-                        if count >= 64 and not supersedes:
-                            card = {
-                                **card,
-                                "profile_key": "",
-                                "profile_category": "",
-                                "confidence": "uncertain",
-                                "kind": "hearsay",
-                            }
-                    cur = conn.execute(
-                        "INSERT INTO memories(conversation_id,kind,when_text,who,what,vibe,hooks,created_at,source_until_id,"
-                        "subject_ids,reporter_ids,evidence,origin,profile_key,profile_category,confidence,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'daily',?,?,?,?)",
-                        (
-                            cid,
-                            card["kind"],
-                            card.get("when", ""),
-                            card.get("who", ""),
-                            card["what"],
-                            card.get("vibe", ""),
-                            card.get("hooks", ""),
-                            now,
-                            max(e["message_id"] for e in card["evidence"]),
-                            json.dumps(card["subject_ids"]),
-                            json.dumps(card["reporter_ids"]),
-                            json.dumps(card["evidence"], ensure_ascii=False),
-                            card.get("profile_key", ""),
-                            card.get("profile_category", ""),
-                            card.get("confidence", "uncertain"),
-                            card_expiry,
-                        ),
-                    )
-                    for old_id in supersedes:
-                        updated = conn.execute(
-                            "UPDATE memories SET superseded_by=? WHERE id=? AND conversation_id=? AND subject_ids=? AND profile_key=? AND superseded_by IS NULL",
-                            (
-                                cur.lastrowid,
-                                old_id,
-                                cid,
-                                json.dumps(card["subject_ids"]),
-                                card["profile_key"],
-                            ),
-                        )
-                        if updated.rowcount != 1:
-                            raise ValueError("stale or cross-subject supersession")
-                    inserted.append((cur.lastrowid, card))
+                inserted = self.write_facts(conn, cid, aliases, cards, now, frozen=now)
                 conn.execute(
                     "UPDATE consolidation_state SET until_id=?,next_offset=?,last_success=?,last_error='' WHERE conversation_id=?",
                     (until, offset, now, cid),

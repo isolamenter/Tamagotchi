@@ -2,12 +2,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import Callable
 
 from dafeiyu.domain.state import StateDomain
 from dafeiyu.repositories.sqlite import Database
 from dafeiyu.runtime import RuntimeState
+
+log = logging.getLogger("dafeiyu")
+
+# Schema 3 already stored chat_type:<cid> for groups and private conversations.
+# Rows created without type information need an explicit group event first.
+CHAT_TYPES = """SELECT c.id, c.chat_id, t.val AS chat_type
+    FROM conversations c LEFT JOIN sys_cache t ON t.key='chat_type:' || c.id"""
+
+
+def _group_chat_id(conn, cid: int) -> str | None:
+    row = conn.execute(CHAT_TYPES + " WHERE c.id=? AND t.val='group'", (cid,)).fetchone()
+    return row["chat_id"] if row else None
+
+
+def active_group(conn, cid: int, chat_id: str | None = None) -> bool:
+    actual = _group_chat_id(conn, cid)
+    return actual is not None and (chat_id is None or actual == chat_id)
 
 
 class ConversationRepository:
@@ -16,16 +34,74 @@ class ConversationRepository:
 
     def _get_or_create_conversation(self, chat_id: str) -> int:
         with self.db.connect() as conn:
-            conn.execute(
+            created = conn.execute(
                 "INSERT INTO conversations(chat_id,created_at,last_update_ts) VALUES(?,?,?) ON CONFLICT(chat_id) DO NOTHING",
                 (chat_id, time.time(), time.time()),
             )
+            if created.rowcount:
+                conn.execute(
+                    "INSERT INTO sys_cache(key,val) VALUES(?,'group')",
+                    (f"chat_type:{created.lastrowid}",),
+                )
+                return created.lastrowid
             return conn.execute(
                 "SELECT id FROM conversations WHERE chat_id=?", (chat_id,)
             ).fetchone()["id"]
 
     async def get_or_create_conversation(self, chat_id: str) -> int:
-        return await asyncio.to_thread(self._get_or_create_conversation, chat_id)
+        """New conversations are created only for verified, directly addressed groups."""
+        cid = await asyncio.to_thread(self._get_or_create_conversation, chat_id)
+        self.runtime.chat_ids[cid] = chat_id
+        return cid
+
+    async def confirm_group_event(self, chat_id: str) -> tuple[int | None, bool]:
+        """A group event can identify existing history, never undo an explicit block."""
+
+        def read():
+            with self.db.connect() as conn:
+                row = conn.execute(CHAT_TYPES + " WHERE c.chat_id=?", (chat_id,)).fetchone()
+                if row is None:
+                    return None, True
+                cid = row["id"]
+                if row["chat_type"] is None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO sys_cache(key,val) VALUES(?,'group')",
+                        (f"chat_type:{cid}",),
+                    )
+                    return cid, active_group(conn, cid, chat_id)
+                return cid, row["chat_type"] == "group"
+
+        cid, allowed = await asyncio.to_thread(read)
+        if cid is not None and allowed:
+            self.runtime.chat_ids[cid] = chat_id
+        return cid, allowed
+
+    async def is_active_group(self, cid: int, chat_id: str | None = None) -> bool:
+        def read():
+            with self.db.connect() as conn:
+                return _group_chat_id(conn, cid)
+
+        actual = await asyncio.to_thread(read)
+        if actual is None or (chat_id is not None and actual != chat_id):
+            return False
+        self.runtime.chat_ids[cid] = actual
+        return True
+
+    async def set_group_enabled(self, cid: int, enabled: bool) -> bool:
+        def write():
+            with self.db.connect() as conn:
+                return bool(
+                    conn.execute(
+                        """UPDATE sys_cache SET val=? WHERE key=? AND val IN ('group','disabled')
+                    AND EXISTS (SELECT 1 FROM conversations WHERE id=?)""",
+                        ("group" if enabled else "disabled", f"chat_type:{cid}", cid),
+                    ).rowcount
+                )
+
+        known = await asyncio.to_thread(write)
+        if known and not enabled:
+            self.runtime.advance_dialogue(cid)
+        return known
 
     def _find_conversation(self, chat_id: str) -> int | None:
         with self.db.connect() as conn:
@@ -99,15 +175,17 @@ class ConversationRepository:
     def _get_gm_conversations(self) -> list[dict]:
         with self.db.connect() as conn:
             rows = conn.execute("""
-                SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id) AS message_count,
+                SELECT c.*, t.val AS chat_type, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id) AS message_count,
                 (SELECT COUNT(*) FROM memories m WHERE m.conversation_id=c.id) AS memory_count,
                 (SELECT MAX(ts) FROM messages m WHERE m.conversation_id=c.id) AS last_message_ts
-                FROM conversations c ORDER BY COALESCE((SELECT MAX(ts) FROM messages m WHERE m.conversation_id=c.id),c.created_at) DESC,c.id
+                FROM conversations c LEFT JOIN sys_cache t ON t.key='chat_type:' || c.id
+                ORDER BY COALESCE((SELECT MAX(ts) FROM messages m WHERE m.conversation_id=c.id),c.created_at) DESC,c.id
             """).fetchall()
         return [
             {
                 "id": r["id"],
                 "chat_id": r["chat_id"],
+                "group_enabled": r["chat_type"] == "group",
                 "title": r["title"],
                 "created_at": r["created_at"],
                 "message_count": r["message_count"],
@@ -135,9 +213,17 @@ class ConversationRepository:
     async def tick_targets(self) -> list[dict]:
         def read():
             with self.db.connect() as conn:
-                return [dict(row) for row in conn.execute("SELECT id, chat_id FROM conversations ORDER BY id")]
+                targets = []
+                for row in conn.execute(CHAT_TYPES + " ORDER BY c.id"):
+                    if row["chat_type"] == "group":
+                        targets.append({"id": row["id"], "chat_id": row["chat_id"]})
+                    elif row["chat_type"] not in ("disabled", "p2p"):
+                        log.warning("skipping unknown chat type conversation=%d", row["id"])
+                return targets
 
-        return await asyncio.to_thread(read)
+        targets = await asyncio.to_thread(read)
+        self.runtime.chat_ids.update((row["id"], row["chat_id"]) for row in targets)
+        return targets
 
     async def resolve_conversation(
         self, conversation_id: int | None

@@ -6,7 +6,7 @@ import time
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.meme import MEME_SELECTION_SCHEMA
-from dafeiyu.integrations.feishu_client import DeliveryRejected, FeishuClient
+from dafeiyu.integrations.feishu_client import DeliveryRejected, FeishuClient, receipt_id
 from dafeiyu.integrations.llm_client import LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
@@ -135,6 +135,7 @@ class DeliveryService:
         image_key: str = "",
         as_card: bool = False,
         used_intentions: tuple[str, ...] = (),
+        reflection_version: int | None = None,
     ) -> int:
         if not text.strip():
             raise ValueError("Cannot send an empty reply")
@@ -142,8 +143,27 @@ class DeliveryService:
         revision = self.runtime.dialogue_revision[conversation_id]
         observed = self.runtime.observer_revision.get(conversation_id, 0)
         if used_intentions:
-            await self.reflection.record(conversation_id, used_intentions, "uncertain")
+            await self.reflection.record(
+                conversation_id, used_intentions, "uncertain", version=reflection_version
+            )
+        elif reflection_version is not None and not await self.reflection.check_version(
+            conversation_id, reflection_version
+        ):
+            raise DeliveryRejected("reflection changed before send")
         try:
+            if not await self.conversations.is_active_group(conversation_id, chat_id):
+                raise DeliveryRejected("inactive group")
+            check_inputs = (
+                bool(used_intentions)
+                or reflection_version is not None
+                or source in {"dream", "diary", "proactive"}
+            )
+            if check_inputs and (
+                self.runtime.input_pending(conversation_id, chat_id)
+                or self.runtime.stale(conversation_id, revision)
+                or observed != self.runtime.observer_revision.get(conversation_id, 0)
+            ):
+                raise DeliveryRejected("conversation changed before send")
             if as_card:
                 elements = [{"tag": "markdown", "content": text}]
                 if image_key:
@@ -157,17 +177,19 @@ class DeliveryService:
                 source_message_id = await self.feishu.send_card(
                     chat_id, {"config": {"wide_screen_mode": True}, "elements": elements}
                 )
-                await self.messages.record_published_card(
-                    conversation_id, source_message_id, text, image_key
-                )
             elif reply_to:
                 source_message_id = await self.feishu.reply_text(reply_to, text)
             else:
                 source_message_id = await self.feishu.send_text(chat_id, text)
+            source_message_id = receipt_id(source_message_id)
         except DeliveryRejected:
             if used_intentions:
                 await self.reflection.record(conversation_id, used_intentions, "rejected")
             raise
+        if as_card:
+            await self.messages.record_published_card(
+                conversation_id, source_message_id, text, image_key
+            )
         # Text succeeds independently of the optional meme.
         message_id = await self.messages.append_message(
             conversation_id,
@@ -175,7 +197,8 @@ class DeliveryService:
             text,
             source=source,
             reply_mode=mode,
-            source_message_id=source_message_id or "",
+            source_message_id=source_message_id,
+            parent_id=reply_to,
         )
         if used_intentions:
             await self.reflection.record(conversation_id, used_intentions, {"sent": message_id})
@@ -192,7 +215,7 @@ class DeliveryService:
             },
         )
         self.runtime.last_bot_ts[conversation_id] = state["last_reply_ts"]
-        self.runtime.remember_parent(conversation_id, source_message_id or "", reply_to)
+        self.runtime.remember_parent(conversation_id, source_message_id, reply_to)
         if source == "direct" and proactive_answered:
             self.runtime.stats(conversation_id).record_answer(
                 conversation_id, state["last_proactive_ts"]
@@ -214,10 +237,14 @@ class DeliveryService:
         return message_id
 
     async def send_image(self, conversation_id: int, chat_id: str, content: bytes) -> str:
+        if not await self.conversations.is_active_group(conversation_id, chat_id):
+            raise DeliveryRejected("inactive group")
         self.runtime.advance_dialogue(conversation_id)
         image_key = await self.feishu.upload_image(content)
         if not image_key:
             raise RuntimeError("image upload failed")
+        if not await self.conversations.is_active_group(conversation_id, chat_id):
+            raise DeliveryRejected("inactive group")
         await self.feishu.send_image(chat_id, image_key)
         await self.messages.append_message(
             conversation_id, "assistant", "【发送了一张图片】", source="manual"

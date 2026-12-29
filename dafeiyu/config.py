@@ -110,6 +110,16 @@ class AppConfig:
     card_enabled: bool
     card_image_timeout_sec: int
 
+    @property
+    def daily_life_enabled(self) -> bool:
+        return bool(
+            self.reflection["daily_life"]
+            and self.long_term_model
+            and self.reflection["enabled"]
+            and self.reflection["use_in_chat"]
+            and self.consolidation["enabled"]
+        )
+
 
 def _load_toml(path: Path) -> dict:
     with open(path, "rb") as f:
@@ -133,6 +143,11 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     persona = _load_toml(ROOT_DIR / "config" / "persona.toml")
     style_corpus = _load_toml(ROOT_DIR / "config" / "style_corpus.toml")
     settings = _load_toml(ROOT_DIR / "config" / "settings.toml")
+    override = env.get("DAILY_LIFE_ENABLED", "").strip().lower()
+    if override not in {"", "true", "false"}:
+        raise ValueError("DAILY_LIFE_ENABLED must be true, false or empty")
+    if override:
+        settings["reflection"]["daily_life"] = override == "true"
 
     memory_config = settings.get("memory", {})
     reply_config = settings.get("reply", {})
@@ -371,7 +386,7 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         raise ValueError("Invalid scheduled timeout")
     ref = config.reflection
     if (
-        any(type(ref[k]) is not bool for k in ("enabled", "use_in_chat"))
+        any(type(ref[k]) is not bool for k in ("enabled", "use_in_chat", "daily_life"))
         or any(
             type(ref[k]) is not int
             for k in ("hour", "max_context_chars", "max_output_tokens", "max_calls_per_day")
@@ -383,4 +398,6 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         or any(not 0 < ref[k] <= 86400 for k in ("timeout_sec", "retry_sec"))
     ):
         raise ValueError("Invalid reflection settings")
+    if config.daily_life_enabled and ref["hour"] != config.consolidation["hour"]:
+        raise ValueError("daily_life requires matching reflection and consolidation hours")
     return config

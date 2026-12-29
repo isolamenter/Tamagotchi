@@ -5,7 +5,12 @@ import json
 import logging
 import time
 
-from dafeiyu.domain.consolidation import CONSOLIDATION_JSON_SCHEMA, PROMPT, validate_result
+from dafeiyu.domain.consolidation import (
+    CONSOLIDATION_JSON_SCHEMA,
+    PROMPT,
+    json_text_prefix,
+    validate_result,
+)
 from dafeiyu.domain.conversation import spoken_name
 
 log = logging.getLogger("dafeiyu")
@@ -18,17 +23,23 @@ class ConsolidationService:
         self.locks: dict[int, asyncio.Lock] = {}
         self.model_limit = asyncio.Semaphore(1)
 
-    async def maybe_consolidate(self, cid: int, now: float | None = None) -> bool:
+    async def maybe_consolidate(
+        self, cid: int, now: float | None = None, *, independent=False, resume=False
+    ) -> bool:
+        if self.config.daily_life_enabled and not independent:
+            return False
         now = time.time() if now is None else now
         options = self.config.consolidation
         date, hour = self.state_domain.local_date_hour(now)
-        if not options["enabled"] or hour < options["hour"]:
+        if not options["enabled"] or (not resume and hour < options["hour"]):
             return False
         lock = self.locks.setdefault(cid, asyncio.Lock())
         if lock.locked():
             return False
         async with lock, self.model_limit:  # Not chat_lock: human replies remain available.
-            if self.runtime.observer_buffer.get(cid):
+            if self.runtime.input_pending(cid) or not await self.memory.memory_repo.group_active(
+                cid
+            ):
                 # Received human messages must be stored before freezing the snapshot.
                 return False
             state = await self.identities.begin_attempt(
@@ -38,9 +49,13 @@ class ConsolidationService:
                 options["max_calls_per_day"],
                 options["retry_sec"],
                 initial_lookback_days=options.get("initial_lookback_days", 0),
+                resume_since=(now - (now + self.config.proactive_tz_offset_hours * 3600) % 86400)
+                if resume
+                else None,
             )
             if state is None:
                 return False
+            date = state["run_date"]
             try:
                 diary_event = next(
                     (e for e in self.config.scheduled_events if e["kind"] == "diary"), None
@@ -127,10 +142,12 @@ class ConsolidationService:
                         sender_name=spoken_name(row["sender_name"], row["sender_open_id"]),
                         mentions=json.loads(row["mentions_json"]),
                         start_offset=start,
-                        legacy_unverified=row["evidence_text"] is None,
+                        legacy_unverified=row["evidence_text"] is None
+                        or row["source"] == "imported",
                         diary_eligible=bool(
                             diary_event
                             and row["evidence_text"] is not None
+                            and row["source"] != "imported"
                             and row["ts"] > cycle_start
                         ),
                         content="",
@@ -144,15 +161,7 @@ class ConsolidationService:
                     text = (
                         row["content"] if row["evidence_text"] is None else row["evidence_text"]
                     )[start:]
-                    take = min(len(text), available)
-                    while len(json.dumps(text[:take], ensure_ascii=False)) > available:
-                        take = max(
-                            0,
-                            take
-                            - max(
-                                1, (len(json.dumps(text[:take], ensure_ascii=False)) - available)
-                            ),
-                        )
+                    take = len(json_text_prefix(text, available))
                     if take == 0 and text:
                         break
                     record.update(content=text[:take], content_complete=take == len(text))
@@ -215,6 +224,8 @@ class ConsolidationService:
                 request = json.dumps(payload, ensure_ascii=False)
                 if len(prompt) + len(request) > options["max_context_chars"]:
                     raise ValueError("context budget exceeded")
+                if not await self.memory.memory_repo.group_active(cid):
+                    return False
                 content = await asyncio.wait_for(
                     self.llm.chat_json(
                         [

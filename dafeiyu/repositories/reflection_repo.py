@@ -1,8 +1,10 @@
 """Conversation-local reflection snapshots and checkpoints in schema 3."""
 
 import json
+import time
 
 from dafeiyu.domain.reflection import active, encode
+from dafeiyu.repositories.conversation_repo import active_group
 from dafeiyu.repositories.sqlite import Database
 
 HUMAN = """role='user' AND source IN ('direct','observer') AND sender_open_id!=''
@@ -94,25 +96,37 @@ class ReflectionRepository:
                 job.update(step=job["step"] + 1, retry=0)
                 write(conn, key, job)
                 return
-            items = active(job["draft"], now)
-            marks = read(conn, f"reflection_marks:{cid}")
-            # Keep fast-loop withdrawals even when a concurrent draft revised the same item.
-            items = [i for i in items if i["id"] not in marks]
-            write(
-                conn,
-                f"reflection:{cid}",
-                dict(
-                    cycle=job["cycle"],
-                    finished=finished_day,
-                    until=job["until"],
-                    version=job["version"] + 1,
-                    items=items,
-                ),
-            )
-            conn.execute(
-                "DELETE FROM sys_cache WHERE key IN (?,?,?)",
-                (key, f"reflection_marks:{cid}", f"reflection_checks:{cid}"),
-            )
+            self.publish(conn, cid, job, now, finished_day)
+            conn.execute("DELETE FROM sys_cache WHERE key=?", (key,))
+
+    @staticmethod
+    def publish(conn, cid, job, now, finished_day):
+        """Switch versions on the same transaction as any linked changes."""
+        state = read(conn, f"reflection:{cid}")
+        if state.get("version", 0) != job["version"]:
+            raise ValueError("stale reflection")
+        marks = read(conn, f"reflection_marks:{cid}")
+        # A new id for the same proposal must not erase a concurrent opt-out.
+        blocked = {
+            (i["subject"], i["kind"], i["summary"])
+            for i in state.get("items", []) if i["id"] in marks
+        }
+        items = [
+            i for i in active(job["draft"], now)
+            if i["id"] not in marks and (i["subject"], i["kind"], i["summary"]) not in blocked
+        ]
+        write(
+            conn,
+            f"reflection:{cid}",
+            dict(
+                cycle=job["cycle"], finished=finished_day, until=job["until"],
+                version=job["version"] + 1, items=items,
+            ),
+        )
+        conn.execute(
+            "DELETE FROM sys_cache WHERE key IN (?,?)",
+            (f"reflection_marks:{cid}", f"reflection_checks:{cid}"),
+        )
 
     def batch(self, cid, job, limit):
         with self.db.connect() as conn:
@@ -169,13 +183,38 @@ class ReflectionRepository:
                 )
             ]
 
-    def mark(self, cid, ids, reason):
+    def mark(self, cid, ids, reason, *, version: int | None = None):
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             state = read(conn, f"reflection:{cid}")
             key = f"reflection_marks:{cid}"
             marks = read(conn, key)
-            valid = {i["id"] for i in state.get("items", [])}
+            valid = {i["id"]: i for i in state.get("items", [])}
+            if reason == "uncertain":
+                if not active_group(conn, cid) or (
+                    version is not None and state.get("version") != version
+                ):
+                    raise ValueError("inactive group or stale reflection")
+                # Reserve the whole selection or nothing. A withdrawal may have arrived
+                # after Decision checked the evidence and before Chat finished writing.
+                checks = read(conn, f"reflection_checks:{cid}")
+                now = time.time()
+                for rid in ids:
+                    item = valid.get(rid)
+                    if (
+                        not item
+                        or item["kind"] != "intention"
+                        or rid in marks
+                        or not item["start"] <= now < item["expires"]
+                    ):
+                        raise ValueError("personal intention unavailable")
+                    since = max(state["until"], checks.get(rid, 0))
+                    if conn.execute(
+                        f"""SELECT 1 FROM messages WHERE conversation_id=?
+                        AND sender_open_id=? AND id>? AND {HUMAN} LIMIT 1""",
+                        (cid, item["subject"], since),
+                    ).fetchone():
+                        raise ValueError("unchecked personal intention updates")
             for rid in ids:
                 if rid in valid:
                     if reason == "rejected":
@@ -190,11 +229,25 @@ class ReflectionRepository:
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             state = read(conn, f"reflection:{cid}")
-            if state.get("version") != hints.version:
+            if state.get("version", 0) != hints.version:
                 return False
+            from dafeiyu.repositories.creation_repo import review_creations
+
+            valid = {i["id"] for i in state.get("items", [])}
+            marks = read(conn, f"reflection_marks:{cid}")
+            if any(i["id"] in marks for i in hints.used):
+                return False
+            review_creations(conn, cid, hints)
+            for rid, mid in hints.dismissed.items():
+                if rid in valid:
+                    marks[rid] = {"withdrawn": mid}
+            if hints.dismissed:
+                write(conn, f"reflection_marks:{cid}", marks)
             key = f"reflection_checks:{cid}"
             checks = read(conn, key)
             for rid, item in hints.items.items():
+                if rid not in valid:
+                    continue
                 rows = hints.updates.get(item["subject"])
                 if rows:
                     checks[rid] = max(checks.get(rid, 0), max(map(int, rows)))
@@ -212,7 +265,7 @@ class ReflectionRepository:
                 if i["id"] not in marks and (not i["subject"] or i["subject"] in speakers)
             ]
             if not items:
-                return [], {}, 0
+                return [], {}, state.get("version", 0)
             updates = {}
             checks = read(conn, f"reflection_checks:{cid}")
             for speaker in {i["subject"] for i in items if i["subject"]}:

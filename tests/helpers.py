@@ -37,7 +37,7 @@ def fact(subject, mid, quote, what, *, key="", supersedes=(), relation="self"):
     }
 
 
-def make_config(db_path: str = "unused-fixture.db"):
+def make_config(db_path: str = "unused-fixture.db", **overrides):
     return load_config(
         {
             "FEISHU_APP_ID": "fixture",
@@ -50,6 +50,7 @@ def make_config(db_path: str = "unused-fixture.db"):
             "OPENAI_BASE_URL": "https://example.invalid/v1",
             "OPENAI_API_KEY": "fixture",
             "STATE_DB": db_path,
+            **overrides,
         }
     )
 

@@ -29,11 +29,11 @@ class RuntimeFixTests(unittest.IsolatedAsyncioTestCase):
         create = AsyncMock(return_value=make_response("蓝鲸"))
         llm.client.responses.create = create
         incoming.feishu.download_image = AsyncMock(return_value=b"\xff\xd8\xfftest")
-        self.assertEqual(await incoming.caption("m", "k"), "【发了一张图：蓝鲸】")
+        self.assertEqual(await incoming.caption("m", "k", self.cid), "【发了一张图：蓝鲸】")
         image = create.await_args.kwargs["input"][0]["content"][1]["image_url"]
         self.assertTrue(image.startswith("data:image/jpeg;base64,"))
         incoming.feishu.download_image.return_value = b"unknown"
-        self.assertIn("没看清", await incoming.caption("m", "k"))
+        self.assertIn("没看清", await incoming.caption("m", "k", self.cid))
         create.assert_awaited_once()
 
     async def test_active_snapshot_status_and_late_embedding(self):

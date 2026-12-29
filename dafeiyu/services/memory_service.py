@@ -38,6 +38,10 @@ MEMORY_COMPRESS_JSON_SCHEMA = {
 }
 
 
+def _dream_context(row):
+    return row.get("source") == "dream" or row.get("parent", {}).get("dream")
+
+
 class MemoryService:
     def __init__(
         self,
@@ -65,14 +69,18 @@ class MemoryService:
         for start in range(0, len(inserted), size):
             batch = inserted[start : start + size]
             texts = [self.memory_domain.format_card_for_embed(card) for _, card in batch]
+            if not await self.memory_repo.embedding_allowed([mid for mid, _ in batch]):
+                return
             vectors = await self.llm.embed_texts(texts, purpose="retrieval_document")
             if not vectors or len(vectors) != len(batch):
                 log.warning("memory embedding batch unavailable count=%d", len(batch))
                 continue
-            await self.memory_repo.store_embeddings([
-                (mid, text, vector)
-                for (mid, _), text, vector in zip(batch, texts, vectors, strict=True)
-            ])
+            await self.memory_repo.store_embeddings(
+                [
+                    (mid, text, vector)
+                    for (mid, _), text, vector in zip(batch, texts, vectors, strict=True)
+                ]
+            )
 
     async def recall_relevant_cards(
         self, conversation_id: int, query: str, k: int = 6, subject_ids=None
@@ -80,6 +88,8 @@ class MemoryService:
         if not query.strip():
             return []
         try:
+            if not await self.memory_repo.group_active(conversation_id):
+                return []
             q_vec = await self.llm.embed_text(query, purpose="retrieval_query")
         except Exception as exc:
             log.warning("recall embedding unavailable: %s", type(exc).__name__)
@@ -158,13 +168,13 @@ class MemoryService:
             )
             fallback = [
                 {
-                    "kind": "imagination" if row.get("source") == "dream" else "hearsay",
+                    "kind": "imagination" if _dream_context(row) else "hearsay",
                     "when": "聊天记录",
                     "who": spoken_name(
                         row.get("sender_name") or "", row.get("sender_open_id") or ""
                     )
                     or (self.config.character_name if row.get("role") == "assistant" else "群友"),
-                    "what": ("梦境原文：" if row.get("source") == "dream" else "聊天原文：")
+                    "what": ("梦境原文：" if _dream_context(row) else "聊天原文：")
                     + (row.get("content") or "").strip(),
                     "vibe": "确定性备忘",
                     "hooks": "",
@@ -270,6 +280,8 @@ class MemoryService:
                     offset += take
             cards_raw = []
             for chunk in chunks:
+                if not await self.memory_repo.group_active(conversation_id):
+                    return
                 user_msg = self.config.compress_user_message_template.format(chunk=chunk)
 
                 try:
@@ -345,7 +357,7 @@ class MemoryService:
                             }
                             for r in sources
                         ]
-                        if any(r["source"] == "dream" for r in sources):
+                        if any(_dream_context(r) for r in sources):
                             card["kind"] = "imagination"
                         elif (
                             not source_ids

@@ -7,9 +7,21 @@ import time
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.memory import MemoryDomain
+from dafeiyu.repositories.conversation_repo import active_group
 from dafeiyu.repositories.sqlite import Database
 
 log = logging.getLogger("dafeiyu")
+
+
+async def _embedding_io(operation):
+    # Cancelling an asyncio waiter does not stop SQLite in its worker thread.
+    # Close its connection before runtime shutdown returns to the caller.
+    task = asyncio.create_task(asyncio.to_thread(operation))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
 
 
 class MemoryRepository:
@@ -36,7 +48,7 @@ class MemoryRepository:
         }
 
     async def subject_cards(
-        self, cid: int, subjects: set[str], limit: int = 8, profiles_only=False
+        self, cid: int, subjects: set[str], limit: int = 8, profiles_only=False, *, now=None
     ) -> list[dict]:
         if not subjects:
             return []
@@ -48,10 +60,10 @@ class MemoryRepository:
                     "WHERE m.conversation_id=? AND s.value IN ("
                     + ",".join("?" for _ in subjects)
                     + ") "
-                    "AND m.superseded_by IS NULL AND (m.expires_at IS NULL OR m.expires_at>unixepoch()) "
+                    "AND m.superseded_by IS NULL AND (m.expires_at IS NULL OR m.expires_at>COALESCE(?,unixepoch())) "
                     + (" AND m.profile_key!=''" if profiles_only else "")
                     + " ORDER BY m.id DESC LIMIT ?",
-                    (cid, *sorted(subjects), limit),
+                    (cid, *sorted(subjects), now, limit),
                 ).fetchall()
             return [{**dict(r), **self._attribution(r), "when": r["when_text"]} for r in rows]
 
@@ -68,13 +80,20 @@ class MemoryRepository:
                     "provider=excluded.provider,model=excluded.model,dimension=excluded.dimension,"
                     "content=excluded.content,vec=excluded.vec,updated_at=excluded.updated_at",
                     [
-                        (self.config.llm_provider, self.config.embed_model, len(vec), content,
-                         self.memory_domain.vec_pack(vec), time.time(), mid)
+                        (
+                            self.config.llm_provider,
+                            self.config.embed_model,
+                            len(vec),
+                            content,
+                            self.memory_domain.vec_pack(vec),
+                            time.time(),
+                            mid,
+                        )
                         for mid, content, vec in rows
                     ],
                 )
 
-        await asyncio.to_thread(write)
+        await _embedding_io(write)
 
     async def store_embedding(self, memory_id: int, content: str, vec: list[float]) -> None:
         await self.store_embeddings([(memory_id, content, vec)])
@@ -255,6 +274,24 @@ class MemoryRepository:
     ) -> list[dict]:
         return await asyncio.to_thread(self._list_cards, conversation_id, limit, before_id)
 
+    async def group_active(self, cid):
+        def check():
+            with self.db.connect() as conn:
+                return active_group(conn, cid)
+
+        return await asyncio.to_thread(check)
+
+    async def embedding_allowed(self, ids):
+        def check():
+            with self.db.connect() as conn:
+                marks = ",".join("?" for _ in ids)
+                rows = conn.execute(
+                    f"SELECT DISTINCT conversation_id FROM memories WHERE id IN ({marks})", ids
+                ).fetchall()
+                return len(rows) == 1 and active_group(conn, rows[0][0])
+
+        return await _embedding_io(check)
+
     def _get_compress_context(self, conversation_id: int) -> tuple[int, int, float, list[dict]]:
         with self.db.connect() as conn:
             conversation_row = conn.execute(
@@ -268,7 +305,8 @@ class MemoryRepository:
             compress_fail_count = conversation_row["compress_fail_count"]
             last_compress_attempt = conversation_row["last_compress_attempt"]
             rows = conn.execute(
-                "SELECT m.* FROM messages m "
+                "SELECT m.*, p.val AS parent FROM messages m "
+                "LEFT JOIN sys_cache p ON p.key='parent:' || m.conversation_id || ':' || m.id "
                 "WHERE m.conversation_id = ? AND m.id > ? ORDER BY m.id LIMIT ?",
                 (
                     conversation_id,
@@ -280,7 +318,7 @@ class MemoryRepository:
             summary_until_id,
             compress_fail_count,
             last_compress_attempt,
-            [dict(row) for row in rows],
+            [{**dict(row), "parent": json.loads(row["parent"] or "{}")} for row in rows],
         )
 
     async def get_compress_context(

@@ -26,6 +26,7 @@ def create_preview():
                 "INSERT INTO conversations(id,chat_id,title,created_at,last_reply_ts,last_proactive_topic) VALUES(?,?,?,?,?,?)",
                 (cid, f"chat-demo-{cid}", title, now - 86400 * 7, now - 120, "今天的摸鱼计划"),
             )
+            conn.execute("INSERT INTO sys_cache(key,val) VALUES(?,'group')", (f"chat_type:{cid}",))
             conn.execute(
                 "INSERT INTO sys_cache(key,val) VALUES(?,?)",
                 (

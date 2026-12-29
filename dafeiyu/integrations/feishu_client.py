@@ -19,7 +19,14 @@ log = logging.getLogger("dafeiyu")
 
 
 class DeliveryRejected(RuntimeError):
-    """The platform explicitly rejected a message; no delivery took place."""
+    """A send was stopped locally or explicitly rejected, with no delivery."""
+
+
+def receipt_id(value: object) -> str:
+    """An incomplete success response is ambiguous. It must not authorize a retry."""
+    if not isinstance(value, str) or not value.strip():
+        raise RuntimeError("Feishu send returned no message_id")
+    return value.strip()
 
 
 class FeishuClient:
@@ -209,7 +216,7 @@ class FeishuClient:
                 data.get("code") if isinstance(data, dict) else "invalid_response",
             )
             raise RuntimeError("Feishu reply failed")
-        return str((data.get("data") or {}).get("message_id") or "")
+        return receipt_id((data.get("data") or {}).get("message_id"))
 
     async def send_text(self, chat_id: str, text: str) -> str:
         data = await self._authed_request(
@@ -233,7 +240,7 @@ class FeishuClient:
                 data.get("code") if isinstance(data, dict) else "invalid_response",
             )
             raise RuntimeError("Feishu send failed")
-        return str((data.get("data") or {}).get("message_id") or "")
+        return receipt_id((data.get("data") or {}).get("message_id"))
 
     # token 失效/缺 scope 的业务码：命中则清缓存换新 token 重试一次。
     # 99991672 = 应用缺 scope（发版后旧 token 无新权限，换新即好）。
@@ -349,10 +356,7 @@ class FeishuClient:
                 data.get("code") if isinstance(data, dict) else "invalid_response",
             )
             raise RuntimeError("Feishu send image failed")
-        message_id = str((data.get("data") or {}).get("message_id") or "")
-        if not message_id:
-            raise RuntimeError("Feishu send image returned no message_id")
-        return message_id
+        return receipt_id((data.get("data") or {}).get("message_id"))
 
     async def send_card(self, chat_id: str, card: dict) -> str:
         data = await self._authed_request(
@@ -376,10 +380,7 @@ class FeishuClient:
                 data.get("code") if isinstance(data, dict) else "invalid_response",
             )
             raise RuntimeError("Feishu send card failed")
-        message_id = str((data.get("data") or {}).get("message_id") or "")
-        if not message_id:
-            raise RuntimeError("Feishu send card returned no message_id")
-        return message_id
+        return receipt_id((data.get("data") or {}).get("message_id"))
 
     async def update_card_message(self, message_id: str, card: dict) -> None:
         data = await self._authed_request(

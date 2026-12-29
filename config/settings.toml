@@ -122,6 +122,8 @@ timeout_sec = 90
 # 需同时设置 LONG_TERM_MODEL。use_in_chat 可关闭实时使用，保留离线反思。
 enabled = true
 use_in_chat = true
+# 显式启用联动。需同时允许聊天使用、启用每日整理且启动时刻一致。
+daily_life = false
 hour = 19
 max_context_chars = 64000
 max_output_tokens = 6000

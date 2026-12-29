@@ -29,6 +29,7 @@ class MessageRepository:
         ts: float | None = None,
         content_kind: str = "text",
         evidence_text: str | None = None,
+        parent_id: str = "",
     ) -> int:
         with self.db.connect() as conn:
             cur = conn.execute(
@@ -51,6 +52,7 @@ class MessageRepository:
                     content if evidence_text is None and content_kind == "text" else evidence_text,
                 ),
             )
+            self._link_parent(conn, conversation_id, cur.lastrowid, parent_id)
             return int(cur.lastrowid)
 
     async def append_message(
@@ -68,6 +70,7 @@ class MessageRepository:
         ts: float | None = None,
         content_kind: str = "text",
         evidence_text: str | None = None,
+        parent_id: str = "",
     ) -> int:
         return await asyncio.to_thread(
             self._append_message,
@@ -84,15 +87,39 @@ class MessageRepository:
             ts,
             content_kind,
             evidence_text,
+            parent_id,
         )
+
+    @staticmethod
+    def _link_parent(conn, cid, mid, parent_id):
+        if not parent_id:
+            return
+        # Resolve within the same group. Persist local links, including dream continuations.
+        row = conn.execute(
+            """SELECT m.id, m.source, p.val FROM messages m
+               LEFT JOIN sys_cache p ON p.key='parent:' || m.conversation_id || ':' || m.id
+               WHERE m.conversation_id=? AND m.source_message_id=? AND m.id<?
+               ORDER BY m.id DESC LIMIT 1""",
+            (cid, parent_id, mid),
+        ).fetchone()
+        if row:
+            dream = row["source"] == "dream" or json.loads(row["val"] or "{}").get("dream", False)
+            conn.execute(
+                "INSERT INTO sys_cache(key,val) VALUES(?,?)",
+                (
+                    f"parent:{cid}:{mid}",
+                    json.dumps(dict(id=row["id"], source=row["source"], dream=dream)),
+                ),
+            )
 
     def _append_observer_batch(self, conversation_id: int, items: list[dict]) -> None:
         with self.db.connect() as conn:
-            conn.executemany(
-                "INSERT INTO messages "
-                "(conversation_id, role, content, ts, sender_name, sender_open_id, is_observer, source, source_message_id, mentions_json, content_kind, evidence_text) "
-                "VALUES (?, 'user', ?, ?, ?, ?, 1, 'observer', ?, ?, ?, ?)",
-                [
+            for item in items:
+                cur = conn.execute(
+                    """INSERT INTO messages
+                    (conversation_id, role, content, ts, sender_name, sender_open_id, is_observer,
+                     source, source_message_id, mentions_json, content_kind, evidence_text)
+                    VALUES (?, 'user', ?, ?, ?, ?, 1, 'observer', ?, ?, ?, ?)""",
                     (
                         conversation_id,
                         item["content"],
@@ -103,10 +130,9 @@ class MessageRepository:
                         json.dumps(item.get("mentions", []), ensure_ascii=False),
                         item.get("content_kind", "text"),
                         item.get("evidence_text", item["content"]),
-                    )
-                    for item in items
-                ],
-            )
+                    ),
+                )
+                self._link_parent(conn, conversation_id, cur.lastrowid, item.get("parent_id"))
 
     async def append_observer_batch(self, conversation_id: int, items: list[dict]) -> None:
         await asyncio.to_thread(self._append_observer_batch, conversation_id, items)

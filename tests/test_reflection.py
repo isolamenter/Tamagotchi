@@ -236,6 +236,69 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertIsNone(await self.s.candidates(self.cid, {"alice"}))
 
+    async def test_personal_intention_checks_before_reserving(self):
+        key = await self.seed("intention")
+
+        async def send():
+            await self.c.services.delivery.send(
+                self.cid, "chat-fixture", "先看第二行", used_intentions=(key,), reflection_version=1
+            )
+
+        with patch("time.time", return_value=NOW + 7 * DAY), self.assertRaises(ValueError):
+            await send()
+        with patch("time.time", return_value=NOW + 1):
+            with (
+                patch.dict(self.s.config.reflection, use_in_chat=False),
+                self.assertRaises(ValueError),
+            ):
+                await send()
+            await self.c.conversation_repo.set_group_enabled(self.cid, False)
+            with self.assertRaises(ValueError):
+                await send()
+            await self.c.conversation_repo.set_group_enabled(self.cid, True)
+            with (
+                patch("dafeiyu.repositories.reflection_repo.write", side_effect=OSError),
+                self.assertRaises(OSError),
+            ):
+                await send()
+            mid = await self.add("以后不要提示了", NOW + 1)
+            with self.assertRaisesRegex(ValueError, "unchecked"):
+                await send()
+            hints = await self.s.candidates(self.cid, {"alice"})
+            hints.select(dict(reviewed=True, use=[], dismiss=[dict(id=key, message=str(mid))]))
+            await self.s.resolve(self.cid, hints, {"alice"})
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                await send()
+        self.assertFalse(self.c.feishu.calls)
+        self.assertIsNone(await self.s.candidates(self.cid, {"alice"}))
+
+    async def test_new_reflection_version_blocks_prepared_chat_even_with_same_id(self):
+        key = await self.seed("intention")
+        self.llm.decision_responses.append(select(dialogue_decision(["alice"]), key))
+        self.llm.responses.append(
+            encode(dict(reply_mode="normal", reply="看第二行", used_intentions=[key]))
+        )
+        with patch("time.time", return_value=NOW + 1):
+            item = await self.c.services.incoming.parse(event("这道谜呢？"))
+            reply = await self.c.services.reply.generate(self.cid, [item], set())
+        self.assertEqual(reply.reflection_version, 1)
+        self.assertEqual(reply.used_intentions, (key,))
+        await self.add("新进展", NOW + DAY - 1)
+        self.llm.responses.append(EMPTY)
+        self.assertTrue(await self.s.run(self.cid, NOW + DAY))
+        self.assertEqual(self.s.repo.current(self.cid)["items"][0]["id"], key)
+        with patch("time.time", return_value=NOW + DAY + 1):
+            for ids in (reply.used_intentions, ()):
+                with self.assertRaises((DeliveryRejected, ValueError)):
+                    await self.c.services.delivery.send(
+                        self.cid,
+                        "chat-fixture",
+                        reply.text,
+                        used_intentions=ids,
+                        reflection_version=reply.reflection_version,
+                    )
+        self.assertEqual(self.c.feishu.calls, [("identity",)])
+
     async def test_cross_day_and_expiration(self):
         first = await self.add()
         self.llm.responses.append(EMPTY)

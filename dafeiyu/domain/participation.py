@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
+
+from dafeiyu.domain.publication import restricted
 
 PROACTIVE_REACTIONS = frozenset({"LAUGH", "THUMBSUP", "HEART", "APPLAUSE", "JIAYI", "SMILE", "OK"})
 SCORES = ("continuation", "bot_relevance", "open_topic", "other_directed")
@@ -26,6 +29,32 @@ PARTICIPATION_JSON_SCHEMA = {
     "properties": PROPERTIES,
     "required": list(PROPERTIES),
 }
+INVITATION_INSTRUCTION = """
+本次额外允许 participation=invite，仅在有一条 invite 候选时可用。先独立判断当前话题能否参与，再选一种行为。
+认真求助、处理故障、私事、冲突、结束话题、已有人接续或不确定都不邀请。群友正在提问或接梗时优先回应，不能顺带另邀。
+仅在新鲜、轻松、开放的多人场景且有空隙时，可独立提一次自己的小愿望，不要求群友先发起。addressed_to 必须为 group，
+topic_state 为 ongoing，target_message_ids 选真实现场的新消息，reflection.use 只选该 invite 编号。不能提高参与分来迁就候选。"""
+
+
+def invitation_schema(schema):
+    props = dict(schema["properties"])
+    props["participation"] = {"type": "string", "enum": [*OPTIONS["participation"], "invite"]}
+    return {**schema, "properties": props}
+
+
+def invitation_scene(fresh):
+    """Reject unsafe or directed scenes before offering a wish to Decision."""
+    return bool(fresh) and all(
+        r.get("is_observer")
+        and r.get("source") == "observer"
+        and r.get("sender_open_id")
+        and not r.get("mentions")
+        and not r.get("parent_role")
+        and (text := (r.get("evidence_text") or "").strip())
+        and not restricted(text, "creation")
+        and not re.search(r"故障|事故|宕机|报警|告警|紧急|求助|救命|争执|吵架|别打扰", text)
+        for r in fresh
+    )
 
 
 def compute_participation_score(data: dict) -> tuple[float, float]:
@@ -50,6 +79,7 @@ class Participation:
     addressed_to: str
     reflection: str = ""
     intentions: tuple[str, ...] = ()
+    reflection_version: int | None = None
 
     def fast_match(self, threshold: float, fresh_ids: set[int], window_end: float) -> bool:
         return (
@@ -68,12 +98,17 @@ class Participation:
         )
 
 
-def decide(data: dict, rows: list[dict], fresh_ids: set[int], threshold: float) -> Participation:
+def decide(
+    data: dict, rows: list[dict], fresh_ids: set[int], threshold: float, *, invite=False
+) -> Participation:
     if not isinstance(data, dict) or not PROPERTIES.keys() <= data.keys():
         raise ValueError("missing participation fields")
     score, continuation = compute_participation_score(data)
     if (
-        any(data[k] not in values for k, values in OPTIONS.items())
+        any(
+            data[k] not in values and not (invite and k == "participation" and data[k] == "invite")
+            for k, values in OPTIONS.items()
+        )
         or type(data["proactive_answered"]) is not bool
         or any(not isinstance(data[k], str) for k in ("reaction", "reason", "topic"))
     ):
@@ -102,12 +137,19 @@ def decide(data: dict, rows: list[dict], fresh_ids: set[int], threshold: float) 
         action = "silent"
     if audience in ("other", "unclear") or data["topic_state"] != "ongoing":
         action = "silent"
+    if action == "invite" and (
+        audience != "group"
+        or data["open_topic"] * (1 - data["other_directed"]) < threshold
+        or data["reaction"]
+        or not invitation_scene([r for r in rows if r["id"] in fresh_ids])
+    ):
+        action = "silent"
     if action in ("brief", "reply") and score < threshold:
         action = "silent"
     if action == "reaction" and data["reaction"] not in PROACTIVE_REACTIONS:
         raise ValueError("invalid reaction")
     reason, topic = data["reason"].strip(), data["topic"].strip()
-    if action in ("brief", "reply") and (not reason or not topic):
+    if action in ("brief", "reply", "invite") and (not reason or not topic):
         raise ValueError("missing topic or reason")
     if audience == "bot" and continuation >= 0.5:
         reason = "群友正在延续与你的对话，请直接接续回答：" + reason

@@ -60,10 +60,18 @@ class NameRequest(BaseModel):
     title: str = Field(max_length=80)
 
 
-async def target(req: Request, conversation_id: int) -> tuple[int, str]:
-    row, _ = await req.app.state.container.conversation_repo.resolve_conversation(conversation_id)
+class GroupStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
+
+
+async def target(req: Request, conversation_id: int, *, local=False) -> tuple[int, str]:
+    conversations = req.app.state.container.conversation_repo
+    row, _ = await conversations.resolve_conversation(conversation_id)
     if row is None:
         raise HTTPException(404, "会话不存在，请刷新会话列表")
+    if not local and not await conversations.is_active_group(conversation_id, row["chat_id"]):
+        raise HTTPException(409, "该会话未确认是群聊或已停用")
     return row["id"], row["chat_id"]
 
 
@@ -94,6 +102,7 @@ async def help_info():
         "target": "conversation_id",
         "read": ["overview", "conversations", "state", "messages", "memories", "journal"],
         "actions": ["text", "image", "speak", "dream", "diary", "tick", "tick-all"],
+        "group_status": "PATCH /gm/conversations/{conversation_id}/enabled",
     }
 
 
@@ -104,14 +113,23 @@ async def conversations(req: Request):
 
 @router.patch("/conversations/{conversation_id}")
 async def rename_conversation(req: Request, conversation_id: int, body: NameRequest):
-    await target(req, conversation_id)
+    await target(req, conversation_id, local=True)
     await req.app.state.container.conversation_repo.rename(conversation_id, body.title.strip())
     return {"ok": True, "message": "会话名称已保存"}
 
 
+@router.patch("/conversations/{conversation_id}/enabled")
+async def set_group_enabled(req: Request, conversation_id: int, body: GroupStatus):
+    await target(req, conversation_id, local=True)
+    repo = req.app.state.container.conversation_repo
+    if not await repo.set_group_enabled(conversation_id, body.enabled):
+        raise HTTPException(409, "仅可更改已确认群聊的启用状态")
+    return {"ok": True, "group_enabled": body.enabled}
+
+
 @router.get("/state")
 async def state(req: Request, conversation_id: int = Query(gt=0)):
-    await target(req, conversation_id)
+    await target(req, conversation_id, local=True)
     return {
         "conversation_id": conversation_id,
         "state": await req.app.state.container.conversation_repo.load_conversation_state(
@@ -128,7 +146,7 @@ async def messages(
     limit: int = Query(default=60, ge=1, le=200),
     before_id: int | None = Query(default=None, gt=0),
 ):
-    await target(req, conversation_id)
+    await target(req, conversation_id, local=True)
     rows = await req.app.state.container.message_repo.recent_messages(
         conversation_id, limit, before_id=before_id
     )
@@ -142,7 +160,7 @@ async def memories(
     limit: int = Query(default=50, ge=1, le=200),
     before_id: int | None = Query(default=None, gt=0),
 ):
-    await target(req, conversation_id)
+    await target(req, conversation_id, local=True)
     rows = await req.app.state.container.memory_repo.list_cards(
         conversation_id, limit, before_id=before_id
     )
@@ -153,7 +171,7 @@ async def memories(
 async def journal(req: Request, conversation_id: int = Query(gt=0)):
     """Read-only: recorded diary/dream sends plus the saved diary draft; never generates."""
     c = req.app.state.container
-    await target(req, conversation_id)
+    await target(req, conversation_id, local=True)
     entries = await c.message_repo.published_journal(conversation_id, JOURNAL_LIMIT)
     for entry in entries:
         entry["date"] = c.state_domain.local_date_hour(entry["ts"])[0]

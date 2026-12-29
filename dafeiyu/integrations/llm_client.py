@@ -85,6 +85,9 @@ def _normalize_strict_schema(schema: dict) -> dict:
     and list every key in `properties` under `required`.
     """
     out = dict(schema)
+    if "$defs" in out:
+        out["$defs"] = {k: _normalize_strict_schema(v) for k, v in out["$defs"].items()}
+    out.pop("default", None)
     schema_type = out.get("type")
     if schema_type == "object" or "properties" in out:
         props = out.get("properties")

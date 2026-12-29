@@ -40,6 +40,7 @@ class GeneratedReply:
     example_ids: frozenset[str] = frozenset()
     proactive_answered: bool = False
     used_intentions: tuple[str, ...] = ()
+    reflection_version: int | None = None
 
     @classmethod
     def wrap_plain_text(cls, text: str) -> str:
@@ -96,6 +97,7 @@ class ConversationDecision:
     need_web_search: bool = True
     reflection: str = ""
     intentions: tuple[str, ...] = ()
+    reflection_version: int | None = None
 
     def guidance(self) -> str:
         if not self.intent:

@@ -6,6 +6,20 @@ import json
 import unicodedata
 
 
+def json_text_prefix(text: str, budget: int) -> str:
+    """Largest prefix fitting the remaining JSON string space, excluding outer quotes."""
+    low, high = 0, min(len(text), budget)
+    if len(json.dumps(text[:high], ensure_ascii=False)) - 2 <= budget:
+        return text[:high]
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(json.dumps(text[:mid], ensure_ascii=False)) - 2 <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low]
+
+
 class DiaryNotReady(ValueError):
     """The current day's completed consolidation has no diary to send."""
 
@@ -229,26 +243,26 @@ def validate_result(
             raise ValueError("invalid alias")
         if status not in {"confirmed", "uncertain", "retired"}:
             raise ValueError("invalid alias status")
-        refs, anchored = evidence(item, {subject})
+        refs, _ = evidence(item, {subject})
 
         def normalized(value):
             return "".join(unicodedata.normalize("NFKC", value).casefold().split())
 
-        observed = [r["quote"] for r in refs]
+        # A verified but unrelated sentence cannot upgrade an imported assertion.
+        support = refs if status == "uncertain" else [r for r in refs if not r["legacy_unverified"]]
+        observed = [r["quote"] for r in support]
         observed += [
             m.get("name", "")
-            for r in refs
+            for r in support
             for m in by_id[r["message_id"]]["mentions"]
             if m.get("open_id") == subject
         ]
         if not any(normalized(alias) in normalized(text) for text in observed):
             raise ValueError("alias has no observed text or platform mention provenance")
-        if status != "uncertain" and all(r["legacy_unverified"] for r in refs):
-            raise ValueError("legacy text alone cannot confirm identity")
-        if status != "uncertain" and subject not in anchored:
+        if status != "uncertain" and not any(r["relation"] in ("self", "mention") for r in support):
             raise ValueError("unanchored confirmed identity")
         if status == "retired" and not any(
-            r["reporter_id"] == subject and r["relation"] == "self" for r in refs
+            r["reporter_id"] == subject and r["relation"] == "self" for r in support
         ):
             raise ValueError("only subject can retire their alias")
         key = (subject, alias.strip())
