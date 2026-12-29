@@ -87,6 +87,7 @@ _TYPES = {
     "literal_error",
     "string_too_long",
     "string_too_short",
+    "string_pattern_mismatch",
     "string_type",
     "int_type",
     "list_type",
@@ -102,8 +103,29 @@ def _reason(exc, stage, origin):
         errors = exc.errors(include_input=False, include_context=False, include_url=False)
         if errors:
             first = errors[0]
+            # Pydantic reports both union branches. If the operation selected end,
+            # diagnose its fields instead of reporting the other branch's op.
+            if first["loc"][2:] == ("ActiveChange", "op"):
+                first = next(
+                    (e for e in errors if e["loc"][:3] == (*first["loc"][:2], "EndChange")),
+                    first,
+                )
             kind = first["type"]
             loc = first["loc"]
+            if (
+                len(loc) >= 4
+                and loc[0] == "changes"
+                and type(loc[1]) is int
+                and 0 <= loc[1] < 1000
+                and loc[2] in {"ActiveChange", "EndChange"}
+            ):
+                if (
+                    loc[2] == "ActiveChange"
+                    and loc[3] in {"cue", "effect", "stop"}
+                    and kind in {"missing", "string_too_short", "string_pattern_mismatch"}
+                ):
+                    return "reflection_missing_scope", f"changes.{loc[1]}.{loc[3]}"
+                loc = (*loc[:2], *loc[3:])
             if kind == "extra_forbidden":
                 loc = loc[:-1]  # The unknown property name is itself untrusted input.
             path = ".".join(
