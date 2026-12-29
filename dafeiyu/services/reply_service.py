@@ -71,6 +71,9 @@ class ReplyService:
                 and any(item.sent_at > state["last_proactive_ts"] for item in items)
                 else ""
             )
+            speakers = {item.sender_open_id for item in items}
+            reflection = self.autonomous.reflection
+            hints = await reflection.candidates(conversation_id, speakers)
             decision = await self.memory.identities.decide_conversation(
                 conversation_id,
                 self.llm,
@@ -90,10 +93,16 @@ class ReplyService:
                 subjects,
                 prompt=self.config.dialogue_decision_prompt,
                 pending_topic=pending_topic,
+                hints=hints,
                 timeout=float(
                     self.config.settings.get("memory", {}).get("identity_resolve_timeout_sec", 8)
                 ),
             )
+            if hints and not self.runtime.observer_buffer.get(conversation_id):
+                note, intentions = await reflection.resolve(
+                    conversation_id, hints, decision.subject_ids & speakers
+                )
+                decision = replace(decision, reflection=note, intentions=intentions)
         self._timing(conversation_id, "decision", started)
         started = time.monotonic()
         if decision.need_memory:
@@ -201,6 +210,8 @@ class ReplyService:
                     "content": "\n".join(tail_parts),
                 }
             )
+        if decision.reflection:
+            messages.append({"role": "user", "content": decision.reflection})
         for item, quoted in zip(items, quoted_contexts, strict=True):
             messages.append(
                 {
@@ -223,13 +234,13 @@ class ReplyService:
             max_tokens=self.config.reply_max_tokens,
             temperature=self.config.reply_temperature,
             web_search=web_search,
-            response_schema=reply_json_schema(),
+            response_schema=reply_json_schema(intentions=decision.intentions),
             search_prose_fallback=GeneratedReply.wrap_plain_text,
             prompt_cache_key=f"dafeiyu:reply:{conversation_id}",
         )
         self._timing(conversation_id, "generation", started)
         reply = replace(
-            GeneratedReply.parse(content),
+            GeneratedReply.parse(content, decision.intentions),
             example_ids=frozenset(example_ids),
             proactive_answered=decision.proactive_answered,
         )
@@ -411,6 +422,7 @@ class ReplyService:
                 else "",
                 proactive_answered=reply.proactive_answered,
                 example_ids=reply.example_ids,
+                used_intentions=reply.used_intentions,
             )
             self._timing(conversation_id, "delivery", started)
         except Exception as exc:

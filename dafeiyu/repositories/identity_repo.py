@@ -367,6 +367,7 @@ class IdentityRepository:
         *,
         prompt: str,
         pending_topic: str = "",
+        hints=None,
     ) -> ConversationDecision:
         """One bounded semantic decision; no other people's facts in the input."""
         aliases = await self.aliases(cid)
@@ -393,6 +394,9 @@ class IdentityRepository:
             "candidate_ids": sorted(candidates),
             "pending_proactive_topic": pending_topic,
         }
+        if hints:
+            payload["reflection"] = hints.payload()
+            prompt += hints.instruction
         # Keep full IDs and current turns; omit whole older context records, never half JSON.
         while len(json.dumps(payload, ensure_ascii=False)) > 10000 and payload["recent"]:
             payload["recent"].pop(0)
@@ -423,6 +427,7 @@ class IdentityRepository:
                     response_schema={
                         "type": "object",
                         "properties": {
+                            **({"reflection": hints.schema} if hints else {}),
                             "subject_ids": {"type": "array", "items": {"type": "string"}},
                             "ambiguous": {"type": "boolean"},
                             "intent": {"type": "string", "enum": sorted(INTENT_GUIDANCE)},
@@ -447,6 +452,7 @@ class IdentityRepository:
                 timeout=timeout,
             )
             data = json.loads(raw)
+            selection = data.pop("reflection", None) if hints else None
             if not isinstance(data, dict) or set(data) != {
                 "subject_ids",
                 "ambiguous",
@@ -477,6 +483,8 @@ class IdentityRepository:
             ):
                 raise ValueError("invalid dialogue decision")
             ambiguity = data["ambiguous"]
+            if hints and not ambiguity:
+                hints.select(selection)
             need_memory = False if ambiguity else data["need_memory"]
             return ConversationDecision(
                 set() if ambiguity else set(ids),

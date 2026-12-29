@@ -200,6 +200,9 @@ class FeishuClient:
                 "content": json.dumps({"text": text}, ensure_ascii=False),
             },
         )
+        if isinstance(data, dict) and data.get("code") not in (None, 0):
+            log.error("reply rejected (code=%s)", data["code"])
+            raise DeliveryRejected("Feishu reply rejected")
         if not data or data.get("code") != 0:
             log.error(
                 "reply failed (code=%s)",

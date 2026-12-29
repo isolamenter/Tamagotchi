@@ -1,0 +1,262 @@
+"""One private reflection publication per conversation and local cycle."""
+
+import asyncio
+import json
+import logging
+import time
+from datetime import date, timedelta
+
+from dafeiyu.domain.reflection import PROMPT, Changes, Hints, apply_changes, encode
+from dafeiyu.repositories.reflection_repo import ReflectionRepository
+from dafeiyu.runtime import metrics
+
+log = logging.getLogger("dafeiyu")
+
+
+class ReflectionService:
+    def __init__(self, config, state, db, llm, observer):
+        self.config = config
+        self.state = state
+        self.repo = ReflectionRepository(db)
+        self.llm = llm
+        self.observer = observer
+        self.limit = asyncio.Semaphore(1)
+        self.tasks = {}
+
+    @property
+    def enabled(self):
+        return bool(self.config.long_term_model and self.config.reflection["enabled"])
+
+    def schedule(self, cid, runtime):
+        if not self.enabled:
+            return
+        task = self.tasks.get(cid)
+        if not task or task.done():
+            self.tasks[cid] = runtime.spawn(self.run(cid))
+
+    async def run(self, cid, now=None):
+        if not self.enabled:
+            return False
+        opts = self.config.reflection
+        async with self.limit:
+            ts = time.time() if now is None else now
+            day, hour = self.state.local_date_hour(ts)
+            cycle = day
+            try:
+                if hour < opts["hour"]:
+                    cycle = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+                if not await asyncio.to_thread(self.repo.pending, cid, cycle, day):
+                    return False
+                await self.observer.flush_observer_buffer(cid)
+                if self.observer.runtime.observer_buffer.get(cid):
+                    return False
+                job = await asyncio.to_thread(self.repo.begin, cid, cycle, day, ts, opts)
+                if not job:
+                    return False
+                started = time.monotonic()
+                prompt, payload, events, done = await asyncio.to_thread(self._prepare, cid, job)
+                raw = await asyncio.wait_for(
+                    self.llm.chat_json(
+                        [
+                            {"role": "system", "content": prompt},
+                            {"role": "user", "content": payload},
+                        ],
+                        max_tokens=opts["max_output_tokens"],
+                        temperature=0.2,
+                        reflection=True,
+                        response_schema=Changes.model_json_schema(),
+                        prompt_cache_key=f"dafeiyu:reflection:{cid}",
+                    ),
+                    timeout=opts["timeout_sec"],
+                )
+                job["draft"] = apply_changes(
+                    raw,
+                    job["draft"],
+                    events,
+                    job["people"],
+                    job["frozen"],
+                    self.config.proactive_tz_offset_hours,
+                )
+                finished = time.time() if now is None else now
+                await asyncio.to_thread(
+                    self.repo.checkpoint,
+                    cid,
+                    job,
+                    done,
+                    finished,
+                    self.state.local_date_hour(finished)[0],
+                )
+                metrics.info(
+                    "reflection conversation=%d cycle=%s calls=%d done=%s cursor=%d target=%d items=%d ms=%d",
+                    cid,
+                    job["cycle"],
+                    job["calls"],
+                    done,
+                    job["cursor"],
+                    job["until"],
+                    len(job["draft"]),
+                    1000 * (time.monotonic() - started),
+                )
+                return done
+            except Exception as exc:
+                log.warning("reflection failed conversation=%d error=%s", cid, type(exc).__name__)
+                return False
+
+    def _prepare(self, cid, job):
+        budget = self.config.reflection["max_context_chars"]
+        prompt = (
+            PROMPT + "\n固定人格（仅供理解角色，不可修改）：\n" + self.config.persona_style_prompt
+        )
+        people = job["people"]
+        inverse = {v: k for k, v in people.items()}
+
+        def person(uid):
+            if not uid:
+                return ""
+            if uid not in inverse:
+                label = f"P{len(people) + 1}"
+                people[label] = uid
+                inverse[uid] = label
+            return inverse[uid]
+
+        rows, more = self.repo.batch(cid, job, budget)
+        if not rows:
+            raise ValueError("empty reflection batch")
+        actors = {r["sender_open_id"] for r in rows if r["role"] == "user"}
+        for r in rows:
+            person(r["sender_open_id"])
+        payload = {
+            "now": self.state.format_local_clock(job["frozen"]),
+            "draft": [],
+            "profiles": [],
+            "history": [],
+            "events": [],
+            "final": False,
+        }
+
+        def remaining():
+            return budget - len(prompt) - len(encode(payload))
+
+        for item in job["draft"]:
+            if item["subject"] and item["subject"] not in actors and item["kind"] != "intention":
+                continue
+            view = {k: item[k] for k in ("id", "kind", "summary", "cue", "effect", "stop")}
+            view.update(
+                subject=person(item["subject"]),
+                outcome=job["outcomes"].get(item["id"]),
+                earliest=self.state.format_local_clock(item["start"]) if item["start"] else "",
+                expires=self.state.format_local_clock(item["expires"]) if item["expires"] else "",
+                evidence=[
+                    {"quote": r["quote"], "at": self.state.format_local_clock(r["ts"])}
+                    for r in item["evidence"][-2:]
+                ],
+            )
+            if remaining() - len(encode(view)) > budget // 2:
+                payload["draft"].append(view)
+        for row in self.repo.profiles(cid, job["frozen"], job["until"]):
+            subjects = json.loads(row["subject_ids"])
+            if subjects and set(subjects) <= actors:
+                profile = {"subjects": [person(x) for x in subjects], "fact": row["what"]}
+                if remaining() - len(encode(profile)) > budget // 2:
+                    payload["profiles"].append(profile)
+        events = []
+        for row in self.repo.history(cid, job):
+            if row["sender_open_id"] not in actors:
+                continue
+            h = dict(
+                id=f"M{row['id']}",
+                speaker=person(row["sender_open_id"]),
+                at=self.state.format_local_clock(row["ts"]),
+                text=row["text"],
+            )
+            if remaining() - len(encode(h)) < budget * 0.7:
+                break
+            payload["history"].append(h)
+            events.append(dict(h, mid=row["id"], ts=row["ts"], historical=True))
+        left = remaining()
+        for row in rows:
+            event = dict(
+                id=f"M{row['id']}",
+                at=self.state.format_local_clock(row["ts"]),
+                speaker=person(row["sender_open_id"]) if row["role"] == "user" else "assistant",
+                source=row["source"],
+                offset=job["offset"],
+                complete=True,
+                text=row["text"],
+            )
+            size = len(encode(event)) + 1
+            if size > left:
+                if payload["events"]:
+                    more = True
+                    break
+                event["complete"] = False
+                while len(encode(event)) + 1 > left and event["text"]:
+                    event["text"] = event["text"][: len(event["text"]) // 2]
+                if not event["text"]:
+                    raise ValueError("reflection context too small")
+                more = True
+                job.update(cursor=row["id"] - 1, offset=job["offset"] + len(event["text"]))
+            else:
+                job.update(cursor=row["id"], offset=0)
+            payload["events"].append(event)
+            events.append(dict(event, mid=row["id"], ts=row["ts"]))
+            left -= size
+            if not event["complete"]:
+                break
+        if len(payload["events"]) == len(rows) and not job["offset"] and more:
+            # LIMIT or a byte budget may have landed exactly at the end.
+            more = bool(self.repo.batch(cid, job, 1)[0])
+        payload["final"] = not more
+        if remaining() < 0:
+            raise ValueError("reflection context overflow")
+        return prompt, encode(payload), events, not more
+
+    async def candidates(self, cid, speakers):
+        if not self.enabled or not self.config.reflection["use_in_chat"] or not speakers:
+            return None
+        try:
+            now = time.time()
+            items, updates, version = await asyncio.to_thread(self.repo.context, cid, speakers, now)
+            # Personal suggestions are never passed between speakers in a mixed batch.
+            selected = []
+            for item in sorted(items, key=lambda i: (i["kind"] != "boundary", not i["subject"])):
+                if item["subject"] and (len(speakers) != 1 or item["subject"] not in updates):
+                    continue
+                selected.append(item)
+                if len(selected) >= 10:
+                    break
+            if selected:
+                subjects = {i["subject"] for i in selected}
+                return Hints(
+                    selected, {s: u for s, u in updates.items() if s in subjects}, now, version
+                )
+            return None
+        except Exception as exc:
+            log.warning("reflection read failed conversation=%d error=%s", cid, type(exc).__name__)
+            return None
+
+    async def record(self, cid, ids, reason):
+        if ids:
+            try:
+                await asyncio.to_thread(self.repo.mark, cid, ids, reason)
+                metrics.info("reflection outcome conversation=%d items=%d", cid, len(ids))
+            except Exception as exc:
+                log.warning(
+                    "reflection mark failed conversation=%d error=%s", cid, type(exc).__name__
+                )
+
+    async def resolve(self, cid, hints, subjects):
+        if not hints:
+            return "", ()
+        for rid, mid in hints.dismissed.items():
+            await self.record(cid, [rid], {"withdrawn": mid})
+        if hints.reviewed and any(hints.updates.values()):
+            try:
+                if not await asyncio.to_thread(self.repo.reviewed, cid, hints):
+                    return "", ()
+            except Exception as exc:
+                log.warning(
+                    "reflection review failed conversation=%d error=%s", cid, type(exc).__name__
+                )
+                return "", ()
+        return hints.guidance(subjects)

@@ -23,9 +23,10 @@ uv sync --frozen --python 3.11
 按 [`.env.example`](.env.example) 填写 `.env`：
 
 - **飞书凭据**：`FEISHU_APP_ID`、`FEISHU_APP_SECRET`、`FEISHU_VERIFICATION_TOKEN`；启用加密回调时再填 `FEISHU_ENCRYPT_KEY`。
-- **模型分工**：`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`CHAT_MODEL`、`DECISION_MODEL`、`EMBED_MODEL`（`IMAGE_MODEL` 可空）。
+- **模型分工**：`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`CHAT_MODEL`、`DECISION_MODEL`、`EMBED_MODEL`（`IMAGE_MODEL` 和 `LONG_TERM_MODEL` 可空）。
   - `DECISION_MODEL`：负责每轮直接回复的统一决策（人物范围、意图、回复模式、记忆检索、联网搜索门控、主动话题回应）、群聊参与判断和过时复核、梗图选择与审核、以及常规上下文压缩。
   - `CHAT_MODEL`：负责正常对话回复、每日身份/个人信息整理与日记草稿、主动插话与梦境正文生成。
+  - `LONG_TERM_MODEL` 只用于独立的群聊反思。设置为 `gpt-6.2-sol` 后，默认每天 19:00 后处理各群新增互动，会产生额外模型费用。留空或关闭 `[reflection].enabled` 可停用，`use_in_chat=false` 只生成内部版本，不用于聊天。设置变更后重启生效。
 - **管理与存储**：`GM_TOKEN` 为空时禁用管理 API；`STATE_DB` 指向新文件或已迁移的 schema-3 数据库（父目录须存在，运行时不会自动升级 schema 1/2 旧库）。
 
 没有 uv 时，生产可在 Python 3.11 虚拟环境中安装 `python -m pip install -r requirements.txt`，开发可安装 `requirements-dev.txt`。

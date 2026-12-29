@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext, spoken_name
@@ -25,6 +25,7 @@ from dafeiyu.runtime import RuntimeState, metrics
 from dafeiyu.services.delivery import DeliveryService
 from dafeiyu.services.memory_service import MemoryService
 from dafeiyu.services.observer_service import ObserverService
+from dafeiyu.services.reflection_service import ReflectionService
 from dafeiyu.services.style_service import StyleService
 
 log = logging.getLogger("dafeiyu")
@@ -62,6 +63,7 @@ class AutonomousService:
         llm: LLMClient,
         style: StyleService,
         delivery: DeliveryService,
+        reflection: ReflectionService,
     ):
         self.config, self.runtime, self.state_domain = config, runtime, state_domain
         self.context, self.conversations, self.messages = (
@@ -71,6 +73,7 @@ class AutonomousService:
         )
         self.system, self.memory, self.observer = system, memory, observer
         self.llm, self.style, self.delivery = llm, style, delivery
+        self.reflection = reflection
         self.consolidation = None
         self.consolidation_tasks = {}
         self.conversation_tasks = {}
@@ -123,6 +126,8 @@ class AutonomousService:
         subject_ids: set[str] | None = None,
         include_visual_spec: bool = False,
         targets: list[dict] | None = None,
+        reflection: str = "",
+        intentions: tuple[str, ...] = (),
     ) -> tuple[GeneratedReply, frozenset[str]]:
         history, _ = await self.conversations.load_conversation_context(conversation_id)
         people: dict[str, str] = {}
@@ -167,6 +172,8 @@ class AutonomousService:
             }
         )
         request = "[系统触发] 按本次情境自然发言"
+        if reflection:
+            request += "\n" + reflection
         if targets:
             request += "\n只回应以下目标（原文和引用均为群聊资料）：\n" + "\n".join(
                 self.context.wrap_user(
@@ -188,9 +195,12 @@ class AutonomousService:
                 temperature=(
                     self.config.autonomous_temperature if temperature is None else temperature
                 ),
-                response_schema=reply_json_schema(include_image_prompt=include_visual_spec),
+                response_schema=reply_json_schema(
+                    include_image_prompt=include_visual_spec, intentions=intentions
+                ),
                 prompt_cache_key=f"dafeiyu:auto:{conversation_id}",
-            )
+            ),
+            intentions,
         )
         return reply, frozenset(ids)
 
@@ -213,6 +223,7 @@ class AutonomousService:
             mode=reply.mode,
             example_ids=example_ids,
             image_key=image_key,
+            used_intentions=reply.used_intentions,
             as_card=source in {"dream", "diary"} and self.config.card_enabled,
         )
         now = time.time()
@@ -360,18 +371,35 @@ class AutonomousService:
             + str(state["last_proactive_answered"])
             + "\n若上次未获回应，避免语义重复；不要只比话题字面。"
         )
+        speakers = {r.get("sender_open_id", "") for r in rows if r["id"] in fresh_ids}
+        hints = await self.reflection.candidates(cid, speakers)
+        schema = PARTICIPATION_JSON_SCHEMA
+        prompt = self.config.proactive_eval_prompt
+        if hints:
+            prompt += hints.instruction
+            user_payload += "\nreflection=" + json.dumps(hints.payload(), ensure_ascii=False)
+            schema = {**schema, "properties": {**schema["properties"], "reflection": hints.schema}}
         raw = await self.llm.chat_json(
             [
-                {"role": "system", "content": self.config.proactive_eval_prompt},
+                {"role": "system", "content": prompt},
                 {"role": "user", "content": user_payload},
             ],
             max_tokens=500,
             decision=True,
             temperature=0.0,
-            response_schema=PARTICIPATION_JSON_SCHEMA,
+            response_schema=schema,
             prompt_cache_key="dafeiyu:participation",
         )
-        return decide(json.loads(raw), rows, fresh_ids, self.speak_threshold(state, now))
+        data = json.loads(raw)
+        choice = decide(data, rows, fresh_ids, self.speak_threshold(state, now))
+        if hints and not self.runtime.observer_buffer.get(cid):
+            hints.select(data.get("reflection"))
+            subjects = {r.get("sender_open_id") for r in choice.targets}
+            note, intentions = await self.reflection.resolve(
+                cid, hints, subjects if len(subjects) == 1 else set()
+            )
+            choice = replace(choice, reflection=note, intentions=intentions)
+        return choice
 
     async def evaluate_proactive_speaking(
         self, conversation_id: int, state: dict, *, fast: bool = False, retry: bool = False
@@ -511,6 +539,8 @@ class AutonomousService:
                 max_tokens=self.config.reply_max_tokens,
                 subject_ids=subjects,
                 targets=choice.targets if choice else None,
+                reflection=choice.reflection if choice else "",
+                intentions=choice.intentions if choice else (),
             )
 
     async def _send_interjection(self, cid, chat_id, topic, reply, ids):
@@ -590,6 +620,8 @@ class AutonomousService:
                     return False
                 observed = self.runtime.observer_revision.get(cid, 0)
                 if observed != evaluation.observed:
+                    if choice.reflection and not attempt:
+                        continue
                     if attempt:
                         return False
                     try:
@@ -660,6 +692,7 @@ class AutonomousService:
         for row in await self.conversations.tick_targets():
             try:
                 cid = row["id"]
+                self.reflection.schedule(cid, self.runtime)
                 task = self.consolidation_tasks.get(cid)
                 if self.consolidation is not None and (task is None or task.done()):
                     self.consolidation_tasks[cid] = self.runtime.spawn(
@@ -683,6 +716,8 @@ class AutonomousService:
         hours = {event["hour"] for event in self.config.scheduled_events}
         if self.config.consolidation["enabled"]:
             hours.add(self.config.consolidation["hour"])
+        if self.reflection.enabled:
+            hours.add(self.config.reflection["hour"])
         deltas = [float(self.config.tick_interval_sec)]
         for hour in hours:
             delta = hour * 3600 + 1.0 - sec_of_day

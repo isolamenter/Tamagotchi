@@ -48,6 +48,8 @@ class Participation:
     reaction: str
     continuation: float
     addressed_to: str
+    reflection: str = ""
+    intentions: tuple[str, ...] = ()
 
     def fast_match(self, threshold: float, fresh_ids: set[int], window_end: float) -> bool:
         return (

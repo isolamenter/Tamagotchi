@@ -21,6 +21,8 @@ class AppConfig:
     openai_base_url: str
     openai_api_key: str
     model_name: str
+    long_term_model: str
+    reflection: dict
     decision_model: str
     embed_model: str
     image_model: str
@@ -166,6 +168,8 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         openai_base_url=env["OPENAI_BASE_URL"],
         openai_api_key=env["OPENAI_API_KEY"],
         model_name=env["CHAT_MODEL"],
+        long_term_model=env.get("LONG_TERM_MODEL", "").strip(),
+        reflection=settings["reflection"],
         decision_model=env["DECISION_MODEL"],
         embed_model=env["EMBED_MODEL"],
         image_model=env.get("IMAGE_MODEL", ""),
@@ -365,4 +369,18 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         raise ValueError("Fresh activity window must be in (0,3600]")
     if not 0 < float(autonomous_config["scheduled_generation_timeout_sec"]) <= 300:
         raise ValueError("Invalid scheduled timeout")
+    ref = config.reflection
+    if (
+        any(type(ref[k]) is not bool for k in ("enabled", "use_in_chat"))
+        or any(
+            type(ref[k]) is not int
+            for k in ("hour", "max_context_chars", "max_output_tokens", "max_calls_per_day")
+        )
+        or not 0 <= ref["hour"] < 24
+        or not 16000 <= ref["max_context_chars"] <= 500000
+        or not 1 <= ref["max_calls_per_day"] <= 100
+        or not 1 <= ref["max_output_tokens"] <= 64000
+        or any(not 0 < ref[k] <= 86400 for k in ("timeout_sec", "retry_sec"))
+    ):
+        raise ValueError("Invalid reflection settings")
     return config

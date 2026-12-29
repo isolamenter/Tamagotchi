@@ -6,13 +6,21 @@ from dataclasses import dataclass
 REPLY_MODES = frozenset({"reaction", "normal", "substantive"})
 
 
-def reply_json_schema(*, include_image_prompt: bool = False) -> dict:
+def reply_json_schema(
+    *, include_image_prompt: bool = False, intentions: tuple[str, ...] = ()
+) -> dict:
     """Return the JSON Schema enforced on reply calls."""
     properties: dict = {
         "reply_mode": {"type": "string", "enum": sorted(REPLY_MODES)},
         "reply": {"type": "string"},
     }
     required = ["reply_mode", "reply"]
+    if intentions:
+        properties["used_intentions"] = {
+            "type": "array",
+            "items": {"type": "string", "enum": list(intentions)},
+        }
+        required.append("used_intentions")
     if include_image_prompt:
         properties["image_prompt"] = {"type": "string"}
         required.append("image_prompt")
@@ -31,6 +39,7 @@ class GeneratedReply:
     image_prompt: str = ""
     example_ids: frozenset[str] = frozenset()
     proactive_answered: bool = False
+    used_intentions: tuple[str, ...] = ()
 
     @classmethod
     def wrap_plain_text(cls, text: str) -> str:
@@ -44,7 +53,7 @@ class GeneratedReply:
         )
 
     @classmethod
-    def parse(cls, content: str) -> GeneratedReply:
+    def parse(cls, content: str, intentions: tuple[str, ...] = ()) -> GeneratedReply:
         data = json.loads(content)
         if not isinstance(data, dict):
             raise ValueError("Expected a reply object")
@@ -56,6 +65,11 @@ class GeneratedReply:
             mode,
             str(data.get("speaker_name") or "").strip(),
             str(data.get("image_prompt") or "").strip(),
+            used_intentions=tuple(
+                i
+                for i in intentions
+                if isinstance(data.get("used_intentions"), list) and i in data["used_intentions"]
+            ),
         )
 
 
@@ -80,6 +94,8 @@ class ConversationDecision:
     proactive_answered: bool = False
     need_memory: bool = True
     need_web_search: bool = True
+    reflection: str = ""
+    intentions: tuple[str, ...] = ()
 
     def guidance(self) -> str:
         if not self.intent:

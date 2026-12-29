@@ -117,3 +117,14 @@ initial_lookback_days = 2
 # 失败/中断的退避；成功批次可在下一次心跳继续。
 retry_sec = 900
 timeout_sec = 90
+
+[reflection]
+# 需同时设置 LONG_TERM_MODEL。use_in_chat 可关闭实时使用，保留离线反思。
+enabled = true
+use_in_chat = true
+hour = 19
+max_context_chars = 64000
+max_output_tokens = 6000
+max_calls_per_day = 12
+timeout_sec = 90
+retry_sec = 900

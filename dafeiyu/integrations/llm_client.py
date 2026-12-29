@@ -258,12 +258,17 @@ class LLMClient:
         max_tokens: int,
         temperature: float,
         decision: bool = False,
+        reflection: bool = False,
         web_search: bool = False,
         response_schema: dict | None = None,
         search_prose_fallback: Callable[[str], str] | None = None,
         prompt_cache_key: str | None = None,
     ) -> str:
         model_name = self.config.decision_model if decision else self.config.model_name
+        if reflection:
+            if decision or web_search or not self.config.long_term_model:
+                raise ValueError("Invalid reflection route")
+            model_name = self.config.long_term_model
         instructions, input_items = _to_responses_input(messages)
         if response_schema is not None:
             text_format: dict = {
@@ -289,6 +294,10 @@ class LLMClient:
                 prompt_cache_key=prompt_cache_key,
             ),
         }
+        if reflection:
+            # Keep Sol independent of Luna's reasoning/temperature settings.
+            kwargs.pop("temperature", None)
+            kwargs.pop("reasoning", None)
         if instructions:
             kwargs["instructions"] = instructions
         if web_search:

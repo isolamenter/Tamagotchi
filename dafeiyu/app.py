@@ -32,6 +32,7 @@ from dafeiyu.services.delivery import DeliveryService
 from dafeiyu.services.incoming import IncomingService
 from dafeiyu.services.memory_service import MemoryService
 from dafeiyu.services.observer_service import ObserverService
+from dafeiyu.services.reflection_service import ReflectionService
 from dafeiyu.services.reply_service import ReplyService
 from dafeiyu.services.scheduled_service import ScheduledService
 from dafeiyu.services.style_service import StyleService
@@ -50,6 +51,7 @@ class AppServices:
     delivery: DeliveryService
     consolidation: ConsolidationService
     scheduled: ScheduledService
+    reflection: ReflectionService
 
 
 @dataclass
@@ -94,7 +96,10 @@ def build_container(config: AppConfig) -> AppContainer:
     consolidation = ConsolidationService(config, runtime, state, identities, memory, llm)
     observer = ObserverService(config, runtime, messages, memory, conversations)
     incoming = IncomingService(context, system, feishu_client, llm)
-    delivery = DeliveryService(config, runtime, conversations, messages, feishu_client, llm)
+    reflection = ReflectionService(config, state, db, llm, observer)
+    delivery = DeliveryService(
+        config, runtime, conversations, messages, feishu_client, llm, reflection
+    )
     autonomous = AutonomousService(
         config,
         runtime,
@@ -108,6 +113,7 @@ def build_container(config: AppConfig) -> AppContainer:
         llm,
         style,
         delivery,
+        reflection,
     )
     autonomous.consolidation = consolidation
     scheduled = ScheduledService(
@@ -130,7 +136,16 @@ def build_container(config: AppConfig) -> AppContainer:
         autonomous,
     )
     services = AppServices(
-        reply, observer, autonomous, memory, style, incoming, delivery, consolidation, scheduled
+        reply,
+        observer,
+        autonomous,
+        memory,
+        style,
+        incoming,
+        delivery,
+        consolidation,
+        scheduled,
+        reflection,
     )
     return AppContainer(
         config,

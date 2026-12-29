@@ -6,7 +6,7 @@ import time
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.meme import MEME_SELECTION_SCHEMA
-from dafeiyu.integrations.feishu_client import FeishuClient
+from dafeiyu.integrations.feishu_client import DeliveryRejected, FeishuClient
 from dafeiyu.integrations.llm_client import LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
@@ -26,9 +26,11 @@ class DeliveryService:
         messages: MessageRepository,
         feishu: FeishuClient,
         llm: LLMClient,
+        reflection,
     ):
         self.config, self.runtime = config, runtime
         self.conversations, self.messages, self.feishu = conversations, messages, feishu
+        self.reflection = reflection
         self.llm = llm
         self._image_keys: dict[str, str] = {}
 
@@ -132,32 +134,40 @@ class DeliveryService:
         example_ids: frozenset[str] = frozenset(),
         image_key: str = "",
         as_card: bool = False,
+        used_intentions: tuple[str, ...] = (),
     ) -> int:
         if not text.strip():
             raise ValueError("Cannot send an empty reply")
         self.runtime.advance_dialogue(conversation_id)
         revision = self.runtime.dialogue_revision[conversation_id]
         observed = self.runtime.observer_revision.get(conversation_id, 0)
-        if as_card:
-            elements = [{"tag": "markdown", "content": text}]
-            if image_key:
-                elements.append(
-                    {
-                        "tag": "img",
-                        "img_key": image_key,
-                        "alt": {"tag": "plain_text", "content": "梦境插图"},
-                    }
+        if used_intentions:
+            await self.reflection.record(conversation_id, used_intentions, "uncertain")
+        try:
+            if as_card:
+                elements = [{"tag": "markdown", "content": text}]
+                if image_key:
+                    elements.append(
+                        {
+                            "tag": "img",
+                            "img_key": image_key,
+                            "alt": {"tag": "plain_text", "content": "梦境插图"},
+                        }
+                    )
+                source_message_id = await self.feishu.send_card(
+                    chat_id, {"config": {"wide_screen_mode": True}, "elements": elements}
                 )
-            source_message_id = await self.feishu.send_card(
-                chat_id, {"config": {"wide_screen_mode": True}, "elements": elements}
-            )
-            await self.messages.record_published_card(
-                conversation_id, source_message_id, text, image_key
-            )
-        elif reply_to:
-            source_message_id = await self.feishu.reply_text(reply_to, text)
-        else:
-            source_message_id = await self.feishu.send_text(chat_id, text)
+                await self.messages.record_published_card(
+                    conversation_id, source_message_id, text, image_key
+                )
+            elif reply_to:
+                source_message_id = await self.feishu.reply_text(reply_to, text)
+            else:
+                source_message_id = await self.feishu.send_text(chat_id, text)
+        except DeliveryRejected:
+            if used_intentions:
+                await self.reflection.record(conversation_id, used_intentions, "rejected")
+            raise
         # Text succeeds independently of the optional meme.
         message_id = await self.messages.append_message(
             conversation_id,
@@ -167,6 +177,8 @@ class DeliveryService:
             reply_mode=mode,
             source_message_id=source_message_id or "",
         )
+        if used_intentions:
+            await self.reflection.record(conversation_id, used_intentions, {"sent": message_id})
         self.runtime.record_style_ids(conversation_id, example_ids)
         state = await self.conversations.mutate_state(
             conversation_id,
