@@ -4,8 +4,8 @@
 
 ## 唯一规范与参考图
 
-- 视觉规则保存在 [`persona.toml`](../../config/persona.toml) 的 `visual.prompt`，聊天上下文和梦境绘图共用；不要在不同提示词另写互相冲突的外观。
-- [`character.png`](../../dafeiyu/web/character.png) 是无字全身角色图，同时用于管理工作台和梦境身份参考。
+- [`persona.toml`](../../config/persona.toml) 的 `visual.prompt` 定义梦境绘图的完整视觉规则，聊天使用 `visual.chat_summary` 中的简述。两者保持同一角色身份。
+- [`character.png`](../../dafeiyu/web/character.png) 是无字全身角色图，用于工作台登录页和梦境身份参考。工作台消息和侧栏使用 [`avatar.png`](../../dafeiyu/web/avatar.png) 的抱鱼近景，手里的鱼只属于这个画面。
 - 固定身份：宽圆脸、蓝眼睛、深蓝至青蓝长卷发、一根前弯呆毛、一对侧生鲸鳍耳、人形双臂双腿、单条自然连接的双叶鲸尾。
 - **只有鲸鳍耳，没有人耳。** 鲸鳍耳位于头部两侧，是身体结构；禁止在其下方或旁边画出肉色耳廓、耳垂，也不能画成“人耳加鲸鳍发饰”。
 - 项目固定使用藏青白色女仆装、白围裙及鲸形徽章，少量哑金装饰；场景插画约 2.8 头身，meme 约 2.1 头身。头身比例不改变角色年龄观感。
@@ -24,7 +24,7 @@ meme 沿用 [`meme_corpus.toml`](../../config/meme_corpus.toml) 的文案与语�
 
 离线测试只验证请求包含规范与参考图，以及资产进入发布包；不能证明真实模型始终遵守耳部和其他解剖要求。
 
-2026-10-28 已用内置 imagegen 修订角色图及全部 26 张 meme，并目视检查完整画面和头部细节。具体提示词、选中资产与 SHA-256 记录见 [`character-normalization.json`](../../assets/character-normalization.json)。比例是创作目标，未做骨骼测量；梦境运行时接口未做真实模型验收。
+本轮重绘保留立绘和全部 26 张 meme 的用途、动作与配字。表情的启用状态仍由场景库控制。具体提示词、选中资产与 SHA-256 记录见 [`character-normalization.json`](../../assets/character-normalization.json)。比例是创作目标，未做骨骼测量。梦境运行时接口未做真实模型验收。
 
 ## 来源与项目调整
 

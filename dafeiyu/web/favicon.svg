@@ -1,16 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="18" fill="#1769e0" />
-  <path
-    d="M13 32c0-10 10-16 22-14 9 1 14 7 14 14 0 6-4 11-10 13-10 5-22-1-26-13Z"
-    fill="white"
-  />
-  <path d="m42 33 12-9-1 12 7 1-12 8" fill="white" />
-  <circle cx="24" cy="29" r="2.5" fill="#1769e0" />
-  <path
-    d="M18 38q6 4 11 0"
-    fill="none"
-    stroke="#1769e0"
-    stroke-width="2.5"
-    stroke-linecap="round"
-  />
+  <rect width="64" height="64" rx="18" fill="#e2eeff" />
+  <g stroke="#182051" stroke-linejoin="round" stroke-linecap="round">
+    <path fill="#4964c9" stroke-width="3"
+      d="M6 37C6 15 32 13 40 29q5 10 9 5-8-4-5-15 7 1 8 8 3-5 9-4 0 10-8 13C50 57 7 58 6 37Z" />
+    <path fill="#fff" d="M7 38q11-3 24 10l3 2Q12 54 7 38Z" />
+    <path fill="#293e95" stroke-width="2" d="M32 39q0 9 11 7l-5-6" />
+    <circle cx="19" cy="33" r="3.3" fill="#141941" />
+  </g>
+  <circle cx="18" cy="32" r="1.3" fill="#fff" />
+  <ellipse cx="25" cy="38" rx="3.6" ry="2" fill="#ffacaa" />
+  <path fill="#69c6ff" d="M22 16C9 14 18 4 22 16Zm3 0c0-14 16-10 0 0Z" />
+  <path fill="none" stroke="#95d5ff" stroke-linecap="round" stroke-width="3" d="M13 28q3-4 8-4" />
 </svg>

@@ -302,7 +302,7 @@ function renderMessages({ first = false, older = false, force = false } = {}) {
             : message.sender_name || "群友";
           return (
             separator +
-            `<article class="message-row${bot ? " assistant" : message.is_observer ? " observer" : ""}" data-message-id="${message.id}"><div class="message-avatar">${bot ? '<img src="/static/character.png" alt="">' : esc(name.slice(0, 1))}</div><div class="message-body"><div class="message-meta"><strong>${esc(name)}</strong>${message.is_observer ? '<span class="source-tag">旁听</span>' : ""}${sourceNames[message.source] ? `<span class="source-tag">${sourceNames[message.source]}</span>` : ""}<time>${clock(message.ts)}</time></div><div class="message-text">${esc(message.content)}</div>${message.meme_tag ? '<div class="subtle">附带一张梗图</div>' : ""}</div></article>`
+            `<article class="message-row${bot ? " assistant" : message.is_observer ? " observer" : ""}" data-message-id="${message.id}"><div class="message-avatar">${bot ? '<img src="/static/avatar.png" alt="">' : esc(name.slice(0, 1))}</div><div class="message-body"><div class="message-meta"><strong>${esc(name)}</strong>${message.is_observer ? '<span class="source-tag">旁听</span>' : ""}${sourceNames[message.source] ? `<span class="source-tag">${sourceNames[message.source]}</span>` : ""}<time>${clock(message.ts)}</time></div><div class="message-text">${esc(message.content)}</div>${message.meme_tag ? '<div class="subtle">附带一张梗图</div>' : ""}</div></article>`
           );
         })
         .join("")
