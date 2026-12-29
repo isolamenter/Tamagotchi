@@ -1,12 +1,119 @@
 """Schema-3 handoff from an atomic daily snapshot to independent public writing."""
 
+import json
 import re
 from datetime import date, timedelta
 
-from dafeiyu.domain.publication import publishable, restricted, trip_only, withdraws
+from dafeiyu.domain.publication import publishable, restricted, restriction_target, withdraws
 from dafeiyu.repositories.conversation_repo import active_group
 from dafeiyu.repositories.creation_repo import load_creations, mark_published, public_creations
 from dafeiyu.repositories.reflection_repo import HUMAN, read, write
+
+
+class Restrictions:
+    """Resolve one group's text requests against individual sources, never a whole day."""
+
+    def __init__(self, conn, cid, kind, rows, now):
+        self.refs = set()
+        self.people = set()
+        self.topics = set()
+        self.corrections = {}
+        for row in rows:
+            text = row["text"]
+            if not withdraws(text, kind):
+                continue
+            parent = read(conn, f"parent:{cid}:{row['id']}").get("id")
+            scope, terms = restriction_target(text)
+            if parent and (scope != "correction" or not terms):
+                # A quoted source has priority over guesses from surrounding messages.
+                self.refs.add(parent)
+                self.refs.update(read(conn, f"published_refs:{cid}:{parent}"))
+                continue
+            if scope == "speaker":
+                self.people.add(row["sender_open_id"])
+            elif scope == "topic":
+                self.topics.update(terms)
+            elif scope == "correction":
+                # An ordinary cancellation is scoped to the speaker AND the named matter.
+                if terms:
+                    self.corrections.setdefault(row["sender_open_id"], set()).update(terms)
+            else:
+                # "这件事别写进日记" refers to the speaker's preceding contribution.
+                prior = conn.execute(
+                    f"""SELECT id,substr(evidence_text,1,12001) AS text FROM messages
+                    WHERE conversation_id=? AND id<? AND sender_open_id=? AND ts>=? AND {HUMAN}
+                    ORDER BY id DESC LIMIT 8""",
+                    (cid, row["id"], row["sender_open_id"], row["ts"] - 86400),
+                )
+                for source in prior:
+                    if not any(withdraws(source["text"], k) for k in ("diary", "dream")):
+                        self.refs.add(source["id"])
+                        break
+
+        if self.refs or self.topics or self.people or self.corrections:
+            for work in load_creations(conn, cid, now):
+                proof = [
+                    {"sender_open_id": e["sender"], "text": e["quote"]} for e in work["evidence"]
+                ]
+                if self.affects(_work_item(work), proof):
+                    self.refs.add(work["id"])
+
+    def affects_history(self, conn, cid, item):
+        originals = ()
+        if self.people or self.corrections:
+            originals = _human_sources(conn, cid, item.get("refs", ()))
+        return self.affects(item, originals)
+
+    def affects(self, item, sources=()):
+        if self.refs.intersection(item.get("refs", ())) or item.get("creation") in self.refs:
+            return True
+        for row in sources:
+            sender = row["sender_open_id"]
+            if sender in self.people or any(
+                term in row["text"].casefold() for term in self.corrections.get(sender, ())
+            ):
+                return True
+        if not self.topics:
+            return False
+        words = [
+            item.get(k, "")
+            for k in ("title", "summary", "theme", "public_detail", "angle", "feeling")
+        ]
+        words.extend(item.get("motifs", ()))
+        words.extend(item.get("aliases", ()))
+        words.extend(row["text"] for row in sources)
+        return any(term in word.casefold() for word in words for term in self.topics)
+
+
+def _human_sources(conn, cid, ids):
+    if not ids:
+        return []
+    return conn.execute(
+        f"""SELECT id,ts,sender_open_id,evidence_text AS text FROM messages
+        WHERE conversation_id=? AND id IN (SELECT value FROM json_each(?)) AND {HUMAN}""",
+        (cid, json.dumps(list(ids))),
+    ).fetchall()
+
+
+def _excluded(snapshot, kind):
+    # A pre-upgrade pause marked every work. Recheck its original request
+    # instead of carrying a blanket exclusion into future snapshots.
+    if kind in snapshot.get("pauses", {}):
+        return {}
+    return snapshot.get("excluded", {}).get(kind, {})
+
+
+def _work_item(work):
+    refs = [e["id"] for e in work["evidence"]]
+    if sent := (work.get("published") or {}).get("sent"):
+        refs.append(sent)
+    return dict(work, refs=refs, creation=work["id"])
+
+
+def _dream_item(conn, cid, row):
+    return dict(
+        theme=row["content"], refs=[row["id"], *read(conn, f"published_refs:{cid}:{row['id']}")]
+    )
 
 
 def save_materials(conn, cid, day, version, until, materials, now):
@@ -15,34 +122,58 @@ def save_materials(conn, cid, day, version, until, materials, now):
     old = read(conn, key)
     if old.get("date", "") >= day:
         raise ValueError("duplicate public snapshot")
-    pauses = materials.get("pauses", {})
-    # A publication restriction does not rewrite facts or delete a work.
-    # Suppress the existing versions until independently revised or retired.
-    # Replacing the snapshot or rotating the top three works cannot clear it.
-    active = {item["id"]: item["revision"] for item in load_creations(conn, cid, now)}
-    excluded = {
-        kind: {
-            key: revision
-            for key, revision in active.items()
-            if kind in pauses or old.get("excluded", {}).get(kind, {}).get(key) == revision
+    notices = _human_sources(
+        conn, cid, set(materials.get("notice_ids", ())) | set(old.get("pauses", {}).values())
+    )
+    works = load_creations(conn, cid, now)
+    excluded = {}
+    filtered = {}
+    for kind in ("diary", "dream"):
+        limits = Restrictions(conn, cid, kind, notices, now)
+        field = kind + "_candidates"
+        filtered[field] = [
+            item
+            for item in materials.get(field, ())
+            if _sources_safe(conn, cid, kind, item, limits)
+        ]
+        excluded[kind] = {
+            work["id"]: work["revision"]
+            for work in works
+            if _excluded(old, kind).get(work["id"]) == work["revision"] or work["id"] in limits.refs
         }
-        for kind in ("diary", "dream")
-    }
+        if kind == "diary":
+            recent = [
+                item
+                for item in old.get("recent", ())
+                if item["creation"] not in excluded[kind]
+                and not limits.affects_history(conn, cid, item)
+            ]
+        else:
+            # Only remember revoked dreams that could still enter the recent window.
+            dreams = conn.execute(
+                """SELECT id, content FROM messages WHERE conversation_id=? AND role='assistant'
+                AND source='dream' AND source_message_id!='' ORDER BY id DESC LIMIT 12""",
+                (cid,),
+            )
+            excluded_dreams = [
+                r["id"]
+                for r in dreams
+                if r["id"] in old.get("excluded_dreams", ())
+                or limits.affects_history(conn, cid, _dream_item(conn, cid, r))
+            ]
     write(
         conn,
         key,
         {
-            "schema": 1,
+            "schema": 2,
             "date": day,
             "version": version,
             "until": until,
             "created": now,
-            "diary_candidates": materials.get("diary_candidates", []),
-            "dream_candidates": materials.get("dream_candidates", []),
-            "pauses": pauses,
+            **filtered,
             "excluded": excluded,
-            "dream_floor": max(pauses.get("dream", 0), old.get("dream_floor", 0)),
-            "recent": [] if "diary" in pauses else old.get("recent", []),
+            "excluded_dreams": excluded_dreams,
+            "recent": recent,
             "status": "pending",
             "calls": 0,
             "retry": 0,
@@ -61,25 +192,27 @@ def _updates(conn, cid, until, since=0):
     rows = conn.execute(
         f"""SELECT id, ts, sender_open_id, substr(evidence_text,1,12001) AS text
             FROM messages WHERE conversation_id=? AND id>? AND ts>=? AND {HUMAN}
-            ORDER BY id LIMIT 121""",
+            ORDER BY id""",
         (cid, until, since),
-    ).fetchall()
-    if len(rows) > 120 or sum(len(r["text"]) for r in rows) > 12000:
-        return None
-    return rows
+    )
+    # A busy group can have hundreds of unrelated messages overnight. Scan
+    # locally, retaining only actual notices and the latest potential motifs.
+    notices, night = [], []
+    for row in rows:
+        text = row["text"]
+        if len(text) > 12000:
+            return None  # The unexamined suffix can contain a withdrawal.
+        if withdraws(text, "diary") or withdraws(text, "dream"):
+            notices.append(row)
+        elif _NIGHT.search(text):
+            night.append(row)
+    return notices + night[-120:]
 
 
-def _blocked(updates, kind):
-    """Ambiguous restrictions pause public use. Never infer a permanent preference."""
-    if updates is None:
-        return True
-    return any(withdraws(r["text"], kind) and not trip_only(r["text"]) for r in updates)
-
-
-def _sources_safe(conn, cid, kind, item, updates):
+def _sources_safe(conn, cid, kind, item, limits):
     refs = item["refs"]
     if not refs:
-        return bool(item.get("creation"))
+        return bool(item.get("creation")) and not limits.affects(item)
     rows = conn.execute(
         f"""SELECT id,sender_open_id,sender_name,
             substr(CASE WHEN role='user' THEN evidence_text ELSE content END,1,12001) AS text
@@ -87,15 +220,15 @@ def _sources_safe(conn, cid, kind, item, updates):
             AND (({HUMAN}) OR (role='assistant' AND source IN ('direct','proactive')))""",
         (cid, *refs),
     ).fetchall()
-    # An explicit cancellation of someone's trip still allows unrelated
-    # contributions by other participants to an already separate joke.
-    paused = {r["sender_open_id"] for r in updates if withdraws(r["text"], kind)}
-    return len(rows) == len(refs) and all(
-        len(row["text"]) <= 12000
-        and not restricted(row["text"], kind)
-        and row["sender_open_id"] not in paused
-        and not (len(row["sender_name"]) > 1 and row["sender_name"] in str(item))
-        for row in rows
+    return (
+        len(rows) == len(refs)
+        and not limits.affects(item, rows)
+        and all(
+            len(row["text"]) <= 12000
+            and not restricted(row["text"], kind)
+            and not (len(row["sender_name"]) > 1 and row["sender_name"] in str(item))
+            for row in rows
+        )
     )
 
 
@@ -112,7 +245,6 @@ class PublicationRepository:
         # supplement is possible. Never touch the formal processing cursor.
         since = 0 if current else now - 15 * 3600
         updates = _updates(conn, cid, until, since)
-        blocked = _blocked(updates, kind)
         guard = {
             "schema": 1,
             "cid": cid,
@@ -123,21 +255,24 @@ class PublicationRepository:
             "until": until,
             "since": since,
             "offered": {},
-            "used": [],
+            "used": None,
             "recent": False,
         }
         payload = {"materials": [], "recent": []}
         if kind == "dream":
             payload["diary_delivered"] = False
-        if blocked or (current and kind in snapshot.get("pauses", {})):
+        if updates is None:
             return payload, guard
+        notices = _human_sources(conn, cid, snapshot.get("pauses", {}).values())
+        limits = Restrictions(conn, cid, kind, [*notices, *updates], now)
 
         def offer(detail, refs, creation="", human_refs=()):
             index = kind[0].upper() + str(len(payload["materials"]) + 1)
             item = dict(refs=refs, creation=creation, human_refs=human_refs, **detail)
-            if publishable(str(detail), kind) and _sources_safe(conn, cid, kind, item, updates):
+            if publishable(str(detail), kind) and _sources_safe(conn, cid, kind, item, limits):
                 payload["materials"].append(dict(id=index, **detail))
                 guard["offered"][index] = item
+                return True
 
         if current:
             for candidate in snapshot[kind + "_candidates"]:
@@ -145,32 +280,47 @@ class PublicationRepository:
                 detail["kind"] = "shared_moment" if kind == "diary" else "association"
                 offer(detail, candidate["refs"], human_refs=candidate.get("human_refs", ()))
             used = {row["creation"] for row in snapshot["recent"]}
-            excluded = snapshot["excluded"][kind]
-            for item in public_creations(conn, cid, now)[:3]:
+            excluded = _excluded(snapshot, kind)
+            works = public_creations(conn, cid, now)
+            offered_works = 0
+            for item in works:
                 if item["id"] in excluded or (kind == "diary" and item["id"] in used):
                     continue
-                offer({k: item[k] for k in ("kind", "title", "summary")}, item["refs"], item["id"])
+                if offer(
+                    {k: item[k] for k in ("kind", "title", "summary")}, item["refs"], item["id"]
+                ):
+                    offered_works += 1
+                    if offered_works == 3:
+                        break
         if kind == "diary":
-            payload["recent"] = [row["theme"] for row in snapshot["recent"]]
+            payload["recent"] = [
+                row["theme"]
+                for row in snapshot["recent"]
+                if not limits.affects_history(conn, cid, row)
+            ]
         else:
             for row in reversed(updates):
                 if row["ts"] < now - 15 * 3600 or restricted(row["text"], kind):
                     continue
                 motifs = list(dict.fromkeys(_NIGHT.findall(row["text"])))[:2]
-                if motifs:
-                    offer(dict(kind="night", motifs=motifs), [row["id"]])
+                if motifs and offer(dict(kind="night", motifs=motifs), [row["id"]]):
                     break
             published = conn.execute(
-                """SELECT source,ts,content FROM messages WHERE conversation_id=? AND id>?
+                """SELECT id,source,ts,content FROM messages WHERE conversation_id=?
                     AND role='assistant' AND source IN ('dream','diary') AND source_message_id!=''
                     ORDER BY id DESC LIMIT 12""",
-                (cid, snapshot.get("dream_floor", 0)),
+                (cid,),
             )
             for row in published:
                 if row["source"] == "diary":
                     if self.state.local_date_hour(row["ts"])[0] == yesterday:
                         payload["diary_delivered"] = True
-                elif len(payload["recent"]) < 2 and publishable(row["content"], kind):
+                elif (
+                    len(payload["recent"]) < 2
+                    and publishable(row["content"], kind)
+                    and row["id"] not in snapshot.get("excluded_dreams", ())
+                    and not limits.affects_history(conn, cid, _dream_item(conn, cid, row))
+                ):
                     payload["recent"].append(row["content"][:120])
         guard["recent"] = bool(payload["recent"])
         return payload, guard
@@ -211,12 +361,18 @@ class PublicationRepository:
         if not guard["offered"] and not guard["recent"]:
             return True
         updates = _updates(conn, cid, guard["until"], guard["since"])
-        if _blocked(updates, guard["kind"]):
+        if updates is None:
             return False
-        offered = guard["offered"].values()
-        if any(withdraws(r["text"], guard["kind"]) for r in updates) and any(
-            not _sources_safe(conn, cid, guard["kind"], item, updates) for item in offered
-        ):
+        notices = _human_sources(conn, cid, snapshot.get("pauses", {}).values())
+        limits = Restrictions(conn, cid, guard["kind"], [*notices, *updates], now)
+        # Before writing, all offered details will reach Chat. Afterwards only
+        # the materials used by the article can invalidate its delivery.
+        offered = guard["offered"]
+        selected = offered if guard["used"] is None else guard["used"]
+        if not all(key in offered for key in selected):
+            return False
+        offered = [offered[key] for key in selected]
+        if any(not _sources_safe(conn, cid, guard["kind"], item, limits) for item in offered):
             return False
         if any(item["creation"] for item in offered):
             valid = {item["id"] for item in public_creations(conn, cid, now)}
@@ -255,15 +411,16 @@ class PublicationRepository:
                 or snapshot["calls"] != guard["attempt"]
             ):
                 return False
+            guard["used"] = article.used
             safe = bool(article.text) and self._valid(conn, cid, guard, now)
             if safe:
-                guard["used"] = article.used
                 chosen = guard["offered"][article.used[0]]
                 snapshot["recent"] = [
                     *snapshot["recent"],
                     {
                         "creation": chosen["creation"],
                         "theme": chosen.get("public_detail") or chosen["title"],
+                        "refs": chosen["refs"],
                     },
                 ][-5:]
                 write(
@@ -283,16 +440,19 @@ class PublicationRepository:
 
     def published(self, cid, job, now):
         guard = job["publication"]
-        ids = [guard["offered"][idx]["creation"] for idx in guard["used"]]
-        ids = [i for i in ids if i]
-        if ids:
-            with self.db.connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute(
-                    """SELECT id FROM messages WHERE conversation_id=? AND source=?
-                    AND role='assistant' AND source_message_id!='' AND content=?
-                    ORDER BY id DESC LIMIT 1""",
-                    (cid, guard["kind"], job["text"]),
-                ).fetchone()
-                if row:
-                    mark_published(conn, cid, ids, row["id"], now)
+        chosen = [guard["offered"][idx] for idx in guard["used"]]
+        ids = [item["creation"] for item in chosen if item["creation"]]
+        refs = sorted({ref for item in chosen for ref in item["refs"]})
+        if not ids and not refs:
+            return
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """SELECT id FROM messages WHERE conversation_id=? AND source=?
+                AND role='assistant' AND source_message_id!='' AND content=?
+                ORDER BY id DESC LIMIT 1""",
+                (cid, guard["kind"], job["text"]),
+            ).fetchone()
+            if row:
+                write(conn, f"published_refs:{cid}:{row['id']}", [*refs, *ids])
+                mark_published(conn, cid, ids, row["id"], now)

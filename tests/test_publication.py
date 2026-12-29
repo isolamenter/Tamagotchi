@@ -44,7 +44,7 @@ def proposal(assistant, human):
     )
 
 
-class PublicWritingTests(unittest.IsolatedAsyncioTestCase):
+class PublicWritingFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -71,7 +71,7 @@ class PublicWritingTests(unittest.IsolatedAsyncioTestCase):
         self.diary = next(e for e in self.config.scheduled_events if e["kind"] == "diary")
         self.dream = next(e for e in self.config.scheduled_events if e["kind"] == "dream")
 
-    async def add(self, text, speaker="alice", ts=None):
+    async def add(self, text, speaker="alice", ts=None, **kwargs):
         role = "assistant" if speaker == "assistant" else "user"
         mid = await self.c.message_repo.append_message(
             self.cid,
@@ -80,6 +80,7 @@ class PublicWritingTests(unittest.IsolatedAsyncioTestCase):
             sender_open_id="" if role == "assistant" else speaker,
             ts=ts or self.now,
             source="direct",
+            **kwargs,
         )
         self.events.append(
             dict(
@@ -112,6 +113,31 @@ class PublicWritingTests(unittest.IsolatedAsyncioTestCase):
     def payload(self):
         return json.loads(self.c.llm.calls[-1][-1]["content"])
 
+    def save_idea(self):
+        with self.c.db.connect() as conn:
+            write(
+                conn,
+                f"creations:{self.cid}",
+                {
+                    "items": [
+                        {
+                            "kind": "interest",
+                            "id": "C1",
+                            "title": "水母证件照",
+                            "summary": "想知道水母用什么底色",
+                            "aliases": [],
+                            "invite_id": "I1",
+                            "evidence": [],
+                            "expires": self.now + 86400 * 3,
+                            "ts": self.now,
+                            "revision": 1,
+                        }
+                    ]
+                },
+            )
+
+
+class PublicWritingTests(PublicWritingFixture):
     async def test_material_validation_drops_wrong_day_speaker_scope_and_private_details(self):
         await self.snapshot()
         data = self.state("public_materials")
@@ -209,29 +235,6 @@ class PublicWritingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.payload()["materials"], [])
         self.assertNotIn("寄存", str(self.payload()))
 
-    def save_idea(self):
-        with self.c.db.connect() as conn:
-            write(
-                conn,
-                f"creations:{self.cid}",
-                {
-                    "items": [
-                        {
-                            "kind": "interest",
-                            "id": "C1",
-                            "title": "水母证件照",
-                            "summary": "想知道水母用什么底色",
-                            "aliases": [],
-                            "invite_id": "I1",
-                            "evidence": [],
-                            "expires": self.now + 86400 * 3,
-                            "ts": self.now,
-                            "revision": 1,
-                        }
-                    ]
-                },
-            )
-
     async def test_empty_day_one_self_report_then_no_repetition(self):
         self.save_idea()
         self.assertFalse(await self.writer.write_diary(self.cid))
@@ -248,7 +251,7 @@ class PublicWritingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.writer.write_diary(self.cid))
         self.assertEqual(len(self.c.llm.calls), 1)
 
-    async def test_restriction_in_last_segment_blocks_old_materials_even_after_empty_cycle(self):
+    async def test_last_segment_rejection_preserves_unrelated_idea_and_prior_dream(self):
         self.save_idea()
         await self.c.message_repo.append_message(
             self.cid,
@@ -273,9 +276,13 @@ class PublicWritingTests(unittest.IsolatedAsyncioTestCase):
                 dict(date="2026-12-27", recent=[dict(creation="", theme="旧话题")]),
             )
             save_materials(conn, self.cid, DAY, 1, stop, merged, self.now)
-        self.assertFalse(self.state("public_materials")["recent"])
-        self.assertFalse(await self.writer.write_diary(self.cid))
-        self.assertFalse(self.c.llm.calls)
+        snapshot = self.state("public_materials")
+        self.assertFalse(snapshot["diary_candidates"] or snapshot["dream_candidates"])
+        self.assertEqual(snapshot["recent"][0]["theme"], "旧话题")
+        self.c.llm.responses.append('{"text":"忽然好奇水母的证件照会是什么颜色。","used":["D1"]}')
+        self.assertTrue(await self.writer.write_diary(self.cid))
+        self.assertIn("水母证件照", str(self.payload()))
+        self.assertNotIn("寄存", str(self.payload()))
         self.now += 86400
         with self.c.db.connect() as conn:
             save_materials(conn, self.cid, MORNING, 2, stop, {}, self.now)
@@ -284,7 +291,8 @@ class PublicWritingTests(unittest.IsolatedAsyncioTestCase):
         self.now += 15 * 3600
         self.c.llm.responses.append('{"text":"梦见一颗星星","used":[],"image_prompt":""}')
         self.assertEqual(await self.publish(), (True, True))
-        self.assertEqual(self.payload(), dict(materials=[], recent=[], diary_delivered=False))
+        self.assertIn("我梦见了水母证件照", self.payload()["recent"])
+        self.assertNotIn("寄存", str(self.payload()))
 
     async def test_diary_only_restriction_does_not_block_an_independent_dream(self):
         a = await self.add("能不能寄存日出？", "assistant")

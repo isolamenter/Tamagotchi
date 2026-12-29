@@ -70,6 +70,7 @@ class PublicationService:
             article = cls.model_validate_json(raw)
             validate_article(article, kind, payload)
             guard["used"] = article.used
+            guard["offered"] = {key: guard["offered"][key] for key in article.used}
             return article, guard
         finally:
             metrics.info(

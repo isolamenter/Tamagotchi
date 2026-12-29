@@ -13,7 +13,8 @@ diary_candidates 最多三项。shared_moment 只写本期真实互动，human_r
 assistant_refs 只填本段普通助手 M 编号。昨晚的互动必须注明昨晚，不能说今天。public_detail 只保留已发生的小事，feeling 和 angle 只写自己的感受、联想。
 dream_candidates 最多三项。association 引用本段 M 编号 refs，只写一两个可自由变形的虚构 motifs。
 不写任何身份、私人行程、敏感信息、他人评价、未确认的计划、原话、邀请。不要把玩笑、梦、提议包装成事实。
-不宜公开、已取消、被限制的题材连同相关联想都不用。前段 materials 有此类素材时在 drop_diary 或 drop_dream
+按说话人、回复关系和具体事项确定限制。取消订单、纠正口误等日常表达不表示拒绝公开别的事。只限制日记时保留独立合格的梦境，反之亦然。
+不宜公开、已取消、被限制的题材连同相关联想都不用。无法判断的相关素材舍弃，保留无关素材。前段 materials 有此类素材时在 drop_diary 或 drop_dream
 填应移除的对应列表序号（从 1 开始）。不必重复前段素材。没有候选或移除项时对应字段填空数组。"""
 
 
@@ -62,31 +63,53 @@ _PRIVATE = re.compile(
     r"(?:周末|明天|下周|凌晨|后天).{0,10}(?:想去|打算|出发|登山|爬山|起床|去医院)",
     re.I,
 )
-_STOP = re.compile(
-    r"(?:别|不要|不许|禁止|不想|不能|别拿|莫).{0,16}(?:提(?!示)|聊|问|说|写|记|发|讲|用|公开|放|画|编|分享|梦)|"
-    r"不去了|不参加了|取消|撤回|算了吧|到此为止|忘掉|删掉|删除|不作数|作废|说错了|更正|"
-    r"不再继续|打住|不要了|停用|保密|别往|别把"
+_PUBLIC_REQUEST = re.compile(
+    r"(?:(?<!特)别(?!人)|不要|不许|禁止|不想|不能|请勿|莫).{0,18}(?:提(?!示)|聊|问|说|写|记|发|讲|用|公开|放|画|编|分享|梦)|保密|别往|别把"
+)
+_CORRECTION = re.compile(
+    r"不去了|不参加了|取消|撤回|算了吧|到此为止|忘掉|删掉|删除|不作数|作废|说错了|更正|不再继续|打住|不要了|停用"
 )
 _INVITE = re.compile(
     r"征集|求取名|帮我.{0,6}(?:起|取|想|选)|(?:大家|你们|谁).{0,6}(?:一起来|来给|来帮|报名|参加|起名|取名|投票)"
 )
-_TRIP = re.compile(r"行程|出行|不去了|登山|爬山|航班")
-_TOPIC = re.compile(r"整个|全部|话题|玩笑|这个梗|都别|别再提|梦|日记")
+_SCOPE = re.compile(r"整个|全部|都别|任何地方|任何形式|再也别提|别再提.{0,8}包括")
+_PERSONAL = re.compile(
+    r"我的(?:话|消息|发言|事|内容|原话)|我说的|关于我|把我(?:写|放|记|发|画|编|加)|(?:写|提到|提|记|画)我(?:[了吧啊，。！]|$)"
+)
+_DIRECTIVE = re.compile(
+    r"这(?:一)?(?:个|件|段|条)?(?:事(?:情)?|梗|玩笑|话题|内容|消息|故事)|"
+    r"这个|这段|这条|那个|刚才|之前|大家|你们|以后|整个|全部|包括|拿去|拿来|"
+    r"今天|今晚|明天|昨晚|刚刚|千万|一定|拜托|麻烦|请勿|这次|刚说的|写入|放入|"
+    r"写进|放进|记进|提起|提到|用在|再说|再提|日记|做梦|梦境|梦里|"
+    r"别|不要|不许|禁止|不想|不能|不再|公开|分享|保密|取消|撤回|更正|说错了|忘掉|删掉|删除|"
+    r"[，。！？、：；,.!?\s「」『』“”]+"
+)
 
 
 def withdraws(text: str, kind: str) -> bool:
-    if not _STOP.search(text):
+    if not (_PUBLIC_REQUEST.search(text) or _CORRECTION.search(text)):
         return False
-    # A request limited to one publication does not cancel a whole project.
     diary = "日记" in text
     dream = "梦" in text
-    if diary != dream and not re.search(r"别再提|整个|都别|取消|撤回|忘掉", text):
+    if diary != dream and not _SCOPE.search(text):
         return kind == ("diary" if diary else "dream")
     return True
 
 
-def trip_only(text):
-    return bool(_TRIP.search(text) and not _TOPIC.search(text))
+def restriction_target(text: str):
+    """Return named subjects, an explicit personal opt-out, or a contextual reference."""
+    direct = bool(_PUBLIC_REQUEST.search(text))
+    personal = bool(_PERSONAL.search(text))
+    terms = [
+        part.strip("请把拿再往跟和给进这那我你它在的了也都就提问说写记发讲用放画编梦里吧啦呀哦啊")
+        for part in _DIRECTIVE.split(_PERSONAL.sub("", text.casefold()))
+    ]
+    terms = {term for term in terms if len(term) >= 2}
+    if not direct:
+        return "correction", terms
+    if personal and not terms:
+        return "speaker", set()
+    return ("topic" if terms else "context"), terms
 
 
 def restricted(text: str, kind: str) -> bool:
@@ -105,11 +128,17 @@ def merge_materials(previous, proposed: Materials, events, day, offset):
         for e in events
         if not e.get("historical") and e.get("source") in {"direct", "observer", "proactive"}
     }
-    # Carry restrictions across segments independently of the proposed
-    # material. No candidate at this point does not mean permission to reuse
-    # an older story or work in the eventual writing request.
-    pauses = dict(previous.get("pauses", {}))
-    result = {"pauses": pauses}
+    # Keep only local evidence IDs across segments. Speaker labels are per request,
+    # so resolve them against the conversation in the publishing transaction.
+    notices = set(previous.get("notice_ids", ()))
+    notices.update(previous.get("pauses", {}).values())
+    notices.update(
+        e["mid"]
+        for e in current.values()
+        if e["speaker"] != "assistant"
+        and any(withdraws(e["text"], kind) for kind in ("diary", "dream"))
+    )
+    result = {"notice_ids": sorted(notices)}
     for kind in ("diary", "dream"):
         key = kind + "_candidates"
         drop = getattr(proposed, "drop_" + kind)
@@ -148,16 +177,7 @@ def merge_materials(previous, proposed: Materials, events, day, offset):
                 row["human_refs"] = [current[ref]["mid"] for ref in item.human_refs]
             if row not in items:
                 items.append(row)
-        # A later segment can withdraw an earlier excerpt even when Sol
-        # forgets to explicitly remove it. A personal trip is never offered.
-        for e in current.values():
-            if (
-                e["speaker"] != "assistant"
-                and withdraws(e["text"], kind)
-                and not trip_only(e["text"])
-            ):
-                pauses[kind] = max(pauses.get(kind, 0), e["mid"])
-        result[key] = [] if kind in pauses else items[:3]
+        result[key] = items[:3]
     return result
 
 
