@@ -1,7 +1,6 @@
 """Coordinate the linked daily cycle and the two existing independent jobs."""
 
 import asyncio
-import logging
 import time
 
 from dafeiyu.domain import daily_life
@@ -10,8 +9,7 @@ from dafeiyu.domain.creations import creation_view
 from dafeiyu.domain.reflection import encode
 from dafeiyu.repositories.daily_life_repo import DailyLifeRepository
 from dafeiyu.runtime import metrics
-
-log = logging.getLogger("dafeiyu")
+from dafeiyu.services.daily_diagnostics import DailyAttempt
 
 
 class DailyLifeService:
@@ -49,6 +47,7 @@ class DailyLifeService:
         if lock.locked():
             return False
         async with lock:
+            attempt = DailyAttempt()
             try:
                 async with self.daily.model_limit, self.reflection.limit:
                     await self.observer.flush_observer_buffer(cid)
@@ -65,8 +64,11 @@ class DailyLifeService:
                         enabled and hour >= self.config.reflection["hour"],
                         self.config,
                     )
-                    if job and not await self._step(job, now):
-                        return False
+                    if job:
+                        attempt = DailyAttempt("prepare", job["step"], job["calls"])
+                        if not await self._step(job, now, attempt):
+                            return False
+                attempt.stage = "diary"
                 if (
                     self.config.daily_life_enabled
                     and hour >= self.config.reflection["hour"]
@@ -75,7 +77,7 @@ class DailyLifeService:
                     await self.observer.flush_observer_buffer(cid)
                     return await self.publication.write_diary(cid, now)
             except Exception as exc:
-                log.warning("daily life failed conversation=%d error=%s", cid, type(exc).__name__)
+                attempt.report(cid, exc)
             return False
 
     async def _resume_separate(self, cid, ts):
@@ -87,7 +89,7 @@ class DailyLifeService:
             return await self.daily.maybe_consolidate(cid, ts, independent=True, resume=True)
         return False
 
-    async def _step(self, job, now):
+    async def _step(self, job, now, attempt: DailyAttempt):
         cid = job["cid"]
         started = time.monotonic()
         opts = self.config.reflection
@@ -119,6 +121,7 @@ class DailyLifeService:
         )
         if not self.reflection.enabled or not await self.conversations.is_active_group(cid):
             return False
+        attempt.stage = "sol"
         raw = await asyncio.wait_for(
             self.daily.llm.chat_json(
                 [{"role": "system", "content": prompt}, {"role": "user", "content": payload}],
@@ -130,11 +133,13 @@ class DailyLifeService:
             ),
             timeout=opts["timeout_sec"],
         )
+        attempt.stage = "validate"
         daily_life.accept(
             raw, job, events, history, profiles, people, self.config.proactive_tz_offset_hours
         )
         finished = time.time() if now is None else now
         job["public"] = job.get("public", True) and self.config.daily_life_enabled
+        attempt.stage = "checkpoint"
         inserted = await asyncio.to_thread(
             self.repo.checkpoint, job, done, finished, self.state.local_date_hour(finished)[0]
         )
@@ -149,6 +154,7 @@ class DailyLifeService:
             (time.monotonic() - started) * 1000,
         )
         if done:
+            attempt.stage = "embeddings"
             self.daily.memory.schedule_embeddings(inserted)
             await self.daily.memory.memory_repo.prune_inactive_embeddings(cid)
         return done
