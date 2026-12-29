@@ -212,6 +212,8 @@ class ReplyService:
                     ),
                 }
             )
+        if example := self.context.long_reply_example(decision):
+            messages.append({"role": "system", "content": example})
         started = time.monotonic()
         content = await self.llm.chat_json(
             messages,

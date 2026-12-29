@@ -4,6 +4,7 @@ import re
 import time
 
 from dafeiyu.config import AppConfig
+from dafeiyu.domain.reply import ConversationDecision
 from dafeiyu.domain.state import StateDomain
 from dafeiyu.domain.style import StyleDomain
 
@@ -34,6 +35,13 @@ class ConversationContext:
 
     def render_style_examples(self, query: str, *, scope: str = "reply") -> str:
         return self.style_domain.render_examples_block(query, scope=scope)
+
+    def long_reply_example(self, decision: ConversationDecision) -> str:
+        if decision.reply_mode != "substantive":
+            return ""
+        examples = self.config.style_corpus["long_reply"]
+        example = examples.get(decision.intent)
+        return f"{examples['header']}\n{example.strip()}" if example else ""
 
     @staticmethod
     def mood_notice(history: list[dict]) -> str:

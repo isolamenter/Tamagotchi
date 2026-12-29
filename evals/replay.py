@@ -160,6 +160,8 @@ async def run_reply_case(
             ),
         }
     )
+    if example := context.long_reply_example(decision):
+        messages.append({"role": "system", "content": example})
     raw = await llm.chat_json(
         messages,
         max_tokens=config.reply_max_tokens,

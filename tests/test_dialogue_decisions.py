@@ -43,6 +43,34 @@ class DialogueDecisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("【项目记忆】", system)
         self.assertNotIn("【可选梗图场景目录】", system)
 
+    async def test_long_reply_example_matches_mode_and_intent(self):
+        examples = self.c.config.style_corpus["long_reply"]
+        intents = ("knowledge", "problem_solving", "emotional_support")
+        item = await self.c.services.incoming.parse(event("@_bot 多讲讲"))
+        for intent, mode in (
+            ("knowledge", "normal"),
+            ("emotional_support", "reaction"),
+            ("casual", "substantive"),
+            *((name, "substantive") for name in intents),
+        ):
+            with self.subTest(intent=intent, mode=mode):
+                self.c.llm.decision_responses.append(
+                    dialogue_decision(["alice"], intent=intent, mode=mode)
+                )
+                await self.reply.generate(self.cid, [item], set())
+                system = "\n".join(
+                    m["content"] for m in self.c.llm.chat_calls[-1] if m["role"] == "system"
+                )
+                selected = [intent] if mode == "substantive" and intent in intents else []
+                self.assertEqual(system.count(examples["header"]), len(selected))
+                if selected:
+                    request = self.c.llm.chat_calls[-1]
+                    self.assertEqual(request[-2]["role"], "user")
+                    self.assertTrue(request[-1]["content"].startswith(examples["header"]))
+                self.assertEqual(
+                    [name for name in intents if examples[name].strip() in system], selected
+                )
+
     async def test_invalid_decision_preserves_raw_query_and_explicit_subject(self):
         item = await self.c.services.incoming.parse(event("@_bot 那个怎么样"))
         self.c.llm.decision_responses.append(
