@@ -85,9 +85,9 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-    async def test_failed_restriction_remains_closed_until_retry_after_restart(self):
-        key = await self.accept("privacy", "不要在日记里写我")
-        with patch("dafeiyu.repositories.house_repo.set_member_policy", side_effect=OSError):
+    async def test_failed_withdrawal_remains_closed_until_retry_after_restart(self):
+        key = await self.accept("privacy", "撤回我的全部投稿")
+        with patch("dafeiyu.repositories.campaign_repo.revoke_contributions", side_effect=OSError):
             await self.events.process(key)
         other = await self.c.conversation_repo.get_or_create_conversation("another")
         restarted = container(self.path)
@@ -101,8 +101,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(restarted.services.events._pending(None))
         with restarted.db.connect() as db:
             self.assertFalse(publication_blocked(db, self.cid))
-        policy = json.loads(await restarted.system_repo.get_sys_cache(f"member:{self.cid}:alice"))
-        self.assertTrue(policy["no_public"])
+        self.assertTrue(await restarted.system_repo.get_sys_cache(f"member_action:{self.cid}:privacy"))
         await asyncio.gather(*tuple(restarted.runtime.background_tasks))
 
     async def test_unrelated_question_delivered_after_other_thread_changes(self):

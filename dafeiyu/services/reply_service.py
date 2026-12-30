@@ -457,7 +457,7 @@ class ReplyService:
                 if await self.messages.is_recalled(conversation_id, message.message_id):
                     return
                 if message.sender_open_id and message.content_kind in ("text", "post"):
-                    await self.messages.preferences_from_text(message)
+                    await self.messages.review_contribution_withdrawal(message)
                 pending = self.runtime.chat_pending_messages.get(conversation_id, ())
                 if any(m.message_id == message.message_id for m in pending):
                     return

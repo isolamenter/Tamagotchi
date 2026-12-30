@@ -1,8 +1,10 @@
-# Agent instructions
+# 大肥鱼 3.0 开发规范
 
 本文件是仓库内所有 AI Agent 的通用开发规范（入库跟踪）。执行部署任务时，若仓库根目录存在本地私有部署规范 `AGENTS.local.md`（已在 `.gitignore` 中忽略，**禁止提交**），请先阅读该文件；不要把服务器地址、发布目录等私有部署细节写入本文件或其他入库文档。
 
 ## 入口与命令
+
+应用版本见 `dafeiyu/__init__.py`，与 `pyproject.toml` 和 `uv.lock` 中的 `dafeiyu` 版本保持一致。数据库 schema 和飞书协议有各自的版本号。
 
 - 先读 [README.md](README.md) 获取环境、启动、测试和维护工具命令，再读 [ARCHITECTURE.md](ARCHITECTURE.md) 了解模块与数据流。
 - 若仓库根目录存在本地文件 `AGENTS.local.md`（已被 `.gitignore` 忽略），一并阅读其中的本地部署与环境规范。

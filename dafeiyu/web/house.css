@@ -72,13 +72,11 @@ aside article { padding-block: 14px }
 .result { white-space: pre-wrap; font-size: 18px; font-weight: 600 }
 form, .personal { max-width: 640px }
 form { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-block: 14px }
-input:not([type="checkbox"]), select {
+input, select {
   min-width: 0; max-width: 100%; flex: 1 1 200px; min-height: 44px; padding: 8px;
   background: white; border: 1px solid #83a4af; border-radius: 6px;
 }
 form label { width: 100%; display: flex; gap: 12px; padding: 8px 0 }
-input[type="checkbox"] { width: 20px; height: 20px; flex-shrink: 0 }
-.personal h2:not(:first-child) { margin-top: 34px }
 .personal article { padding-top: 14px }
 .personal article p { font-size: 18px }
 summary { cursor: pointer; color: var(--sea); min-height: 44px; padding-block: 8px }

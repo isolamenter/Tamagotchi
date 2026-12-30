@@ -29,7 +29,7 @@ class AppTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_health_and_public_shell(self):
-        self.assertEqual(self.client.get("/healthz").json(), {"ok": True, "version": "2.0.0"})
+        self.assertEqual(self.client.get("/healthz").json(), {"ok": True, "version": "3.0.0"})
         response = self.client.get("/web")
         self.assertEqual(response.status_code, 200)
         self.assertIn("群聊工作台", response.text)

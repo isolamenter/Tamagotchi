@@ -13,7 +13,6 @@ from fastapi.testclient import TestClient
 
 from dafeiyu.app import create_app
 from dafeiyu.repositories.feishu_records import summary
-from dafeiyu.repositories.house_repo import member_policy
 from dafeiyu.repositories.visibility import publication_blocked
 from dafeiyu.services.feishu_events import ADDED, RECALL, RECEIVE, REMOVED
 from tests.helpers import container, event, participation_eval
@@ -21,7 +20,7 @@ from tests.test_feishu_recovery import CHAT, REACTION, TENANT, header
 from tests.test_publication import MORNING, PublicWritingFixture
 from tests.test_reflection import NOW
 
-OPT_OUT = "不要把我的事写进日记"
+WITHDRAW = "撤回我的全部投稿"
 
 
 class Events(unittest.IsolatedAsyncioTestCase):
@@ -50,9 +49,11 @@ class Events(unittest.IsolatedAsyncioTestCase):
         await self.e.process()
         await asyncio.gather(*tuple(self.e.running.values()))
 
-    def assert_opt_out(self):
+    def assert_withdrawal(self):
         with self.c.db.connect() as conn:
-            self.assertTrue(member_policy(conn, self.cid, "alice")["no_public"])
+            self.assertIsNotNone(conn.execute(
+                "SELECT 1 FROM sys_cache WHERE key GLOB ?", (f"member_action:{self.cid}:*",)
+            ).fetchone())
             self.assertFalse(publication_blocked(conn, self.cid))
 
     async def reboot_absent(self):
@@ -63,14 +64,14 @@ class Events(unittest.IsolatedAsyncioTestCase):
         await self.e.verify()
         await self.drain()
 
-    async def test_delayed_policy_during_startup(self):
+    async def test_delayed_withdrawal_during_startup(self):
         await self.known_group()
         await self.e.prepare_startup()
-        await self.submit("m", OPT_OUT, lag=1000)
+        await self.submit("m", WITHDRAW, lag=1000)
         self.assertFalse(await self.groups.is_active_group(self.cid))
         await self.e.verify()
         await self.drain()
-        self.assert_opt_out()
+        self.assert_withdrawal()
 
     async def test_membership_recheck_during_parse(self):
         await self.known_group()
@@ -85,11 +86,11 @@ class Events(unittest.IsolatedAsyncioTestCase):
             return await original(msg)
 
         incoming.parse = recheck
-        await self.e.process(await self.submit("m", OPT_OUT))
+        await self.e.process(await self.submit("m", WITHDRAW))
         incoming.parse = original
         await self.e.verify()
         await self.drain()
-        self.assert_opt_out()
+        self.assert_withdrawal()
 
     async def test_first_message_reboot(self):
         await self.submit("first")
@@ -126,7 +127,7 @@ class Events(unittest.IsolatedAsyncioTestCase):
         m = event("@_bot 早安", message_id="other")
         m["message"]["mentions"][0]["id"]["open_id"] = "bob"
         await self.e.accept(header(RECEIVE, "other"), m)
-        await self.submit("next", OPT_OUT, mention=False)
+        await self.submit("next", WITHDRAW, mention=False)
         await self.drain()
         await self.drain()
         self.assertFalse(self.e._pending(None))
@@ -160,13 +161,13 @@ class Events(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res.status_code, expected)
             self.assertEqual(await self.groups.is_active_group(self.cid), expected == 200)
 
-    async def test_policy_immediately_after_first_mention(self):
+    async def test_withdrawal_immediately_after_first_mention(self):
         await self.submit("first")
-        await self.submit("second", OPT_OUT, mention=False)
+        await self.submit("second", WITHDRAW, mention=False)
         await self.drain()
         self.cid = await self.groups.find_conversation(CHAT)
         self.assertIsNotNone(self.cid)
-        self.assert_opt_out()
+        self.assert_withdrawal()
 
     async def test_remove_reaction_during_membership_check(self):
         await self.known_group()

@@ -216,15 +216,14 @@ class AdoptedWorksTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.reflection.candidates(self.cid, {"bob"}, NAME))
         self.assertNotIn(NAME, str(await self.c.services.house.book(self.member)))
 
-    async def test_house_identity_protects_first_time_users_without_chat_history(self):
+    async def test_existing_credit_restriction_without_chat_history(self):
         await self.c.message_repo.append_message(
             self.cid, "assistant", "小白和彩虹", source="diary", source_message_id="published"
         )
         self.assertTrue((await self.c.services.house.book(self.member))["entries"])
-        await self.c.services.house.update(
-            SimpleNamespace(identity=self.member.identity, cid=self.cid, name="小白"),
-            dict(version=0, no_credit=True, no_followup=False, no_public=False),
-        )
+        with self.c.db.connect() as db:
+            write(db, f"credit_name:{self.cid}:alice", "小白")
+            set_member_policy(db, self.cid, "alice", no_credit=True)
         self.assertFalse((await self.c.services.house.book(self.member))["entries"])
 
     async def test_metrics_distinguish_actual_clicks_from_people_and_delivery_attempts(self):

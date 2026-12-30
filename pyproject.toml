@@ -1,6 +1,6 @@
 [project]
 name = "dafeiyu"
-version = "2.0.0"
+version = "3.0.0"
 description = "Feishu chat bot and administration service"
 requires-python = ">=3.11,<3.15"
 dependencies = [

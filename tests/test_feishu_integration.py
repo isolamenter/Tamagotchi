@@ -281,7 +281,7 @@ class FeishuIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.c.feishu.calls)
         self.assertNotIn("old-audio", str(await s._load(self.cid, "diary", day)))
 
-    async def test_opt_out_credit_does_not_remove_anonymous_story(self):
+    async def test_old_preference_commands_do_not_change_visibility(self):
         await self.messages.append_message(
             self.cid, "user", "这件事", sender_name="橙子", sender_open_id="alice"
         )
@@ -291,12 +291,14 @@ class FeishuIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.messages.append_message(
             self.cid, "assistant", "橙子的故事", source="diary", source_message_id="named"
         )
-        await self.c.services.reply.handle_message_event(event("@_bot 别在日记里写我的名字"))
+        for i, text in enumerate(("别在日记里写我的名字", "别把我写进日记", "不要主动追问我")):
+            await self.c.services.reply.handle_message_event(event("@_bot " + text, message_id=f"pref{i}"))
         self.assertTrue(await self.messages.find_by_source_message_id(self.cid, "anon"))
-        self.assertFalse(await self.messages.find_by_source_message_id(self.cid, "named"))
+        self.assertTrue(await self.messages.find_by_source_message_id(self.cid, "named"))
         with self.c.db.connect() as db:
             policy = member_policy(db, self.cid, "alice")
-            self.assertTrue(policy["no_credit"])
+            self.assertFalse(policy["no_credit"])
+            self.assertFalse(policy["no_followup"])
             self.assertFalse(policy["no_public"])
 
     async def test_batch_receipts_and_derived_reply_hidden_if_first_source_recalled(self):

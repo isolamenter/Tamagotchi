@@ -135,7 +135,7 @@ class HouseTests(unittest.TestCase):
         self.assertEqual(self.web.get(callback).status_code, 403)
         self.assertEqual(self.web.get("/gm/conversations").status_code, 401)
         self.assertEqual(self.web.get(self.here + "/me?open_id=someone").status_code, 400)
-        prefs = self.web.get(self.here + "/me").json()["preferences"]
+        prefs = dict(kind="fact", id=1, version=1, action="stop")
         self.assertEqual(self.post("/me", dict(prefs, open_id="someone")).status_code, 422)
         self.assertEqual(self.web.post(self.here + "/me", json=prefs).status_code, 403)
         other = house_link(self.c.config, self.other)
@@ -250,9 +250,9 @@ class HouseTests(unittest.TestCase):
         personal = self.web.get(self.here + "/me").json()
         self.assertEqual([row["text"] for row in personal["facts"]], ["小雨", "喜欢烘焙"])
         self.assertNotIn("evidence", str(personal))
-        prefs = dict(personal["preferences"], no_followup=True)
-        self.assertEqual(self.post("/me", prefs).status_code, 200)
-        self.assertEqual(self.post("/me", prefs).status_code, 409)
+        self.assertNotIn("preferences", personal)
+        prefs = dict(version=0, no_followup=True, no_public=True, no_credit=True)
+        self.assertEqual(self.post("/me", prefs).status_code, 422)
         correction = {
             "kind": "fact",
             "id": 1,

@@ -206,7 +206,7 @@ class DeliveryReview(unittest.IsolatedAsyncioTestCase):
             status = json.loads(value(conn, skey))["status"]
         self.assertTrue(draft and status != "skipped", f"独立稿件被移除，状态 {status}")
 
-    async def test_09_failed_policy_persistence_blocks_publication_until_review(self):
+    async def test_09_failed_withdrawal_persistence_blocks_publication_until_review(self):
         from dafeiyu.domain.consolidation import DiaryNotReady
 
         mid = await self.c.message_repo.append_message(
@@ -228,11 +228,11 @@ class DeliveryReview(unittest.IsolatedAsyncioTestCase):
                     evidence=[dict(message_id=mid, quote="准备买一把蓝伞")],
                 ),
             )
-        request = event("@_bot 别把我写进日记", sender="alice", message_id="privacy-now")
+        request = event("@_bot 撤回我的全部投稿", sender="alice", message_id="privacy-now")
         key = await self.events.accept(header(RECEIVE, "request-privacy"), request)
         self.assertTrue(key)
         with patch(
-            "dafeiyu.repositories.house_repo.set_member_policy",
+            "dafeiyu.repositories.campaign_repo.revoke_contributions",
             side_effect=OSError("synthetic write failure"),
         ) as write:
             await self.events.process(key)
@@ -244,5 +244,5 @@ class DeliveryReview(unittest.IsolatedAsyncioTestCase):
         except DiaryNotReady:
             pass
         self.assertNotIn(
-            "蓝伞", str(self.c.feishu.calls), "限制保存失败，尚有待核对原文，旧日记仍发出"
+            "蓝伞", str(self.c.feishu.calls), "撤回投稿失败，尚有待核对原文，旧日记仍发出"
         )

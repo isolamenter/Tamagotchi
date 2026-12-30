@@ -228,11 +228,10 @@ async def main():
                     if name == "works":
                         await expect(page.locator("main")).to_contain_text("开瓶的早晨")
                     if name == "me" and width == 390:
-                        await page.get_by_label("日记和梦境里不要署我的名").check()
-                        await page.get_by_role("button", name="保存偏好").click()
-                        await expect(page.locator("#notice")).to_contain_text("已保存")
+                        await expect(page.get_by_text("我的称呼与记忆")).to_be_visible()
+                        await expect(page.get_by_text("保存偏好")).to_have_count(0)
                         await page.screenshot(
-                            path=str(OUT / "house-preferences-390.png"), full_page=True
+                            path=str(OUT / "house-memory-390.png"), full_page=True
                         )
             await tab(page, "events")
             page.once("dialog", lambda dialog: dialog.accept())

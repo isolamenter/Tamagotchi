@@ -178,7 +178,6 @@ class HouseRepository:
             self._check(conn, cid, chat, user)
             policy = member_policy(conn, cid, user)
             return {
-                "preferences": {k: policy[k] for k in (*PREFERENCES, "version")},
                 "facts": list(_facts(conn, cid, user)),
                 "pending": len(policy["paused"]) + len(policy["retired"]),
             }
@@ -191,11 +190,6 @@ class HouseRepository:
                 write(conn, f"credit_name:{cid}:{user}", name)
             old = member_policy(conn, cid, user)
             version = changes["version"]
-            if "kind" not in changes:
-                if old["version"] != version:
-                    raise ValueError("偏好已更新，请刷新后再试")
-                set_member_policy(conn, cid, user, **{k: changes[k] for k in PREFERENCES})
-                return "已保存本群偏好"
             kind, rid = changes["kind"], changes["id"]
             if not any(
                 f["kind"] == kind and f["id"] == rid and f["version"] == version

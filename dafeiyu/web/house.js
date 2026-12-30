@@ -177,24 +177,7 @@ function events(list, compact = false) {
 
 function personal(data) {
   const section = el("section", "", "personal");
-  section.append(el("h2", "本群偏好"), el("p", "这里的操作只对当前群生效。", "quiet"));
-  const form = el("form");
-  const prefs = {...data.preferences};
-  for (const [key, label] of [
-    ["no_credit", "日记和梦境里不要署我的名"],
-    ["no_public", "不要把我的发言写进日记或梦境"],
-    ["no_followup", "不要主动追问我的近况"]
-  ]) {
-    const input = el("input");
-    input.type = "checkbox";
-    input.checked = prefs[key];
-    input.onchange = () => { prefs[key] = input.checked; };
-    const line = el("label");
-    line.append(input, label);
-    form.append(line);
-  }
-  form.append(button("保存偏好", event => save(event.currentTarget, "/me", prefs), "save"));
-  section.append(form, el("h2", "我的称呼与记忆"));
+  section.append(el("h2", "我的称呼与记忆"));
   if (data.pending) section.append(el("p", data.pending + " 条记录已停止使用，等待核对。", "quiet"));
   if (!data.facts.length) section.append(el("p", "还没有可查看的本人记录。", "quiet"));
   for (const {id, kind, version, text} of data.facts) {

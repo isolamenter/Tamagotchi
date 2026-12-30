@@ -28,13 +28,6 @@ class Entry(Strict):
     entry: Literal["link", "tab", "menu"]
 
 
-class Preferences(Strict):
-    version: int = Field(ge=0)
-    no_credit: bool
-    no_public: bool
-    no_followup: bool
-
-
 class Correction(Strict):
     kind: Literal["fact", "alias"]
     id: int = Field(gt=0)
@@ -156,7 +149,7 @@ async def me(req: Request, member: Current):
 
 
 @router.post("/house/{slug}/me")
-async def update(req: Request, member: Current, body: Preferences | Correction):
+async def update(req: Request, member: Current, body: Correction):
     with access():
         try:
             return {"message": await service(req).update(member, body.model_dump())}

@@ -177,7 +177,7 @@ class FeishuPrivacyTests(unittest.IsolatedAsyncioTestCase):
             "引用其他群友的合格证据不能让禁止公开的细节进入日记正文",
         )
 
-    async def test_first_message_no_credit_applies_to_already_published_name(self):
+    async def test_chat_does_not_change_member_preferences(self):
         name = "蓝乌贼"
         await self.messages.append_message(
             self.cid,
@@ -200,13 +200,8 @@ class FeishuPrivacyTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn(name, str(house.book(self.cid, CHAT, "bob")))
         await self.receive(event("@_bot 别在日记里写我的名字", message_id="om_privacy"))
-        self.assertTrue(house.personal(self.cid, CHAT, "alice")["preferences"]["no_credit"])
-        entries = house.book(self.cid, CHAT, "bob")["entries"]
-        self.assertEqual(
-            [entry["text"] for entry in entries],
-            ["匿名故事"],
-            "首次发言才查到的姓名也应从小屋旧稿排除，并保留匿名作品",
-        )
+        self.assertNotIn("preferences", house.personal(self.cid, CHAT, "alice"))
+        self.assertIn(name, str(house.book(self.cid, CHAT, "bob")))
 
 
 if __name__ == "__main__":

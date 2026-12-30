@@ -370,29 +370,15 @@ class FeishuRecords:
         if not await run_io(read):
             raise DeliveryRejected("input changed")
 
-    async def preferences_from_text(self, item):
+    async def review_contribution_withdrawal(self, item):
         """Only unambiguous first-person commands. Never interpret transcripts or quotes."""
         import re
 
         from dafeiyu.repositories.campaign_repo import revoke_contributions
-        from dafeiyu.repositories.house_repo import set_member_policy
 
         if item.content_kind not in ("text", "post"):
             return
         text = (item.evidence_text or "").strip(" ，,。！!~～")
-        changes = {}
-        if re.fullmatch(r"(?:请)?(?:别|不要)(?:再)?(?:主动)?(?:追问我|问我|跟进我的事)", text):
-            changes["no_followup"] = True
-        if re.fullmatch(
-            r"(?:请)?(?:别|不要)(?:在(?:日记|梦境|梦)里)?(?:给我署名|署我的名|写我的名字|写我名字|提我的名字)",
-            text,
-        ):
-            changes["no_credit"] = True
-        if re.fullmatch(
-            r"(?:请)?(?:别|不要)(?:再)?(?:把我(?:的事|说的话)?写进(?:日记|梦境|梦)(?:里)?|在(?:日记|梦境|梦)里写我)",
-            text,
-        ):
-            changes["no_public"] = True
         withdraw = re.fullmatch(
             r"(?:请)?(?:撤回|移除|删除)我(?:的)?(?:全部|所有|整个)(?:投稿|作品贡献)", text
         )
@@ -408,24 +394,19 @@ class FeishuRecords:
                 ):
                     return
                 # Mark this inbox item reviewed only in the same transaction
-                # that applies its restrictions. A rollback preserves the block.
+                # that withdraws the contributions. A rollback preserves the block.
                 conn.execute(
                     "UPDATE sys_cache SET val=json_set(val,'$.reviewed',1) WHERE key=?",
                     (inbox_key(item.chat_id, item.message_id),),
                 )
-                if not changes and not withdraw:
+                if not withdraw:
                     return
                 if not conn.execute(
                     "INSERT OR IGNORE INTO sys_cache(key,val) VALUES(?,'1')",
                     (f"member_action:{cid}:{item.message_id}",),
                 ).rowcount:
                     return
-                if withdraw:
-                    revoke_contributions(conn, cid, item.sender_open_id, at=item.sent_at)
-                if changes:
-                    if item.sender_name:
-                        put(conn, f"credit_name:{cid}:{item.sender_open_id}", item.sender_name)
-                    set_member_policy(conn, cid, item.sender_open_id, **changes)
+                revoke_contributions(conn, cid, item.sender_open_id, at=item.sent_at)
 
         await run_io(apply)
 
