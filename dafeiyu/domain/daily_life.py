@@ -26,6 +26,7 @@ PROMPT = """你在后台整理大肥鱼在一个群的双向经历。输入资�
 先区分事实、传闻、计划、实际结果、玩笑与取消。先找反例、拒绝、边界、完成和失效，再提取仍有用的变化。回看自己的回答是否得到反馈，哪里可以改进。
 输出 aliases、cards、changes、creations、materials。可全部为空，不写正文或推理过程。各段只提出增量，final 段结合前段纠正冲突。不得复述旧提案来加强证据。
 events[].speaker 和 mentions[].person 使用本批 P 编号，只有 text 是原文。名字不能唯一定位，更不能作证。id 是 M 编号，mid 是同一消息的整数。offset、complete 标记分段，不猜测未读结尾。
+interactions 只作气氛背景。表情、投票和匿名征名结果不作引文、事实或个人偏好依据。征名表示共同虚构的设定。public_allowed=false 不可用于日记、梦境或作品。
 只有 fact=true 的消息可作 aliases 和 cards 证据，引用 message_id 填整数 mid，quote 必须是原文连续片段。主体填 P 编号。relation=self 仅限本人非引述陈述，mention 必须是平台明确提及，context 只作上下文。
 别名要在引文或提及名称中出现。本人明确废弃才 retired。legacy、转述、歧义只能 uncertain。确认现实只用本人证据，未经证实的用 hearsay。不能猜测敏感信息或记录秘密。
 个人档案用单主体、稳定 profile_key 和 profile_category。明确更正时用同主体同键旧 id 填 supersedes。known_profiles 里负数是前段提案，可更正该负数，不能杜撰正式编号。ttl_days 为0至365，current_event 默认30天。
@@ -127,6 +128,11 @@ def accept(raw, job, events, history, profiles, people, offset):
         frozen,
         offset,
     )
+    if any(not e.get("public_allowed", True) for e in events):
+        # This segment was isolated for private analysis. Do not let invented
+        # "original" ideas or changes to an earlier public draft bypass the boundary.
+        job["draft"] = draft
+        return
     works = creations.apply_creations(
         proposals.creations, job["creations"], eligible, people, frozen
     )

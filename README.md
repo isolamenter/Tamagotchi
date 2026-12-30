@@ -7,7 +7,7 @@
 ## 技术栈与环境
 
 - Python 3.11–3.14（标准库 `tomllib`）、FastAPI / Uvicorn、SQLite（schema 3）。
-- 飞书 HTTP 事件回调（`im.message.receive_v1`）；模型统一使用 OpenAI 兼容 Responses / Embeddings / Images API。
+- 飞书 HTTP 事件和卡片回调，OpenAI 兼容 Responses / Embeddings / Images API。可选飞书语音识别与兼容 Speech API 的朗读。
 - 管理工作台为原生 HTML/CSS/JavaScript，无 Node 构建步骤。
 - 真实运行需要飞书应用凭据与聊天/决策/向量模型；生成梦境配图时还需支持参考图的图像模型（`images.edit`）。离线测试不需要真实凭据。
 
@@ -41,7 +41,7 @@ uv run --frozen python -m uvicorn dafeiyu.app:create_app --factory --env-file .e
 
 - `/healthz`：健康检查（仅代表进程存活，不检查飞书或模型可用性）。
 - `/web`：Web 管理工作台，所有 `/gm/*` 读写 API 均校验 `X-GM-Token`。
-- `/feishu/webhook`：飞书 `im.message.receive_v1` 回调入口，请求体上限 10 MiB，超限返回 HTTP 413。群聊称呼需 `im:chat.members:read`（或等价群信息读权限），处理中表情需 `im:message.reactions:write_only`；缺少时分别退回“名字未知”和无表情，不影响回复。工作台读取梦境配图使用 `GET /im/v1/images/:image_key`（仅读取本应用上传图片）。
+- `/feishu/webhook` 接收群消息、表情、撤回、群变动和卡片操作，请求体上限 10 MiB，超限返回 HTTP 413。群聊称呼需 `im:chat.members:read`（或等价群信息读权限），处理中表情需 `im:message.reactions:write_only`；缺少时分别退回“名字未知”和无表情，不影响回复。工作台读取梦境配图使用 `GET /im/v1/images/:image_key`（仅读取本应用上传图片）。
 
 配置由 [`dafeiyu/config.py`](dafeiyu/config.py) 加载，人设、提示词、运行参数与语料分别位于 [`config/`](config/) 下的 TOML 文件中（密钥不写入 TOML）。启动会自动初始化风格向量索引并开启后台周期循环。
 
@@ -52,6 +52,41 @@ uv run --frozen python -m uvicorn dafeiyu.app:create_app --factory --env-file .e
 - **群聊直接回复**：仅处理群聊 `@` 消息，忽略 `p2p` 私聊。每批直接消息并行执行一次 `DECISION_MODEL` 统一决策与风格检索；仅在全局开启且 `need_web_search=true`（或决策失败回退）时为 `CHAT_MODEL` 挂载 `web_search` 工具。合格的单条直接回复在文字发送成功后，由 `DECISION_MODEL` 选图并核验原文证据。
 - **群聊旁听和无 @ 续接**。仅在已有会话内处理旁听。引用大肥鱼或她刚发言后的 90 秒内，合并连续消息后快速判断是否需要接话。普通插话仍按 60 秒周期评估，保留 30 秒最短间隔和无人回应退避。决策模型选择目标和参与方式，可以保持沉默、点表情、简短接梗或正常交流。生成期间有新旁听消息时，发送前复核草稿。
 - **默认的每日整理与日记/梦境**。每日 19:00 后对新增人类原文（含旁听）分批整理，单次 `CHAT_MODEL` 调用同事务产出身份别名、带证据的个人记忆卡与当日日记草稿（不发消息）。梦境（默认 10:00）与日记（默认 19:00）在配置窗口内自动发布，发送前复查 `@` 冲突与发送防重状态机。
+
+### 飞书群聊接入
+
+只需基础对话时保留原来的凭据。回调使用飞书 2.0 事件头，核对 token、应用和租户。推荐设置 `FEISHU_TENANT_KEY` 固定租户。新群首次真人 @ 才建会话。启动核对机器人是否仍在群，无法确认时暂停后台动作，稍后重试，或由核验开始后新发的真人群消息确认。迟到的旧消息不能恢复资格。机器人被移出后即使重新入群，也要由管理员恢复原有会话。
+
+| 功能 | 接入和启用方式 |
+| --- | --- |
+| 聊天与话题 | 订阅 `im.message.receive_v1`。按需申请群 @ 或全群真人消息、发消息、消息读取和资源权限。引用缺失时只尝试补查指定消息，不遍历群历史。 |
+| 表情与撤回 | 订阅 `im.message.reaction.created_v1`、`im.message.reaction.deleted_v1`、`im.message.recalled_v1`。未授权时无法同步未收到的操作。 |
+| 群变动 | 订阅 `im.chat.member.bot.added_v1`、`im.chat.member.bot.deleted_v1`、`im.chat.disbanded_v1`、`im.chat.updated_v1` 和 `im.chat.member.user.added_v1`、`im.chat.member.user.deleted_v1`。核对群信息、机器人在群和群成员读取权限。 |
+| 语音 | 安装可执行的 `ffmpeg`。有飞书识别权益时设 `FEISHU_ASR_ENABLED=true`。需朗读时同时填写 `TTS_MODEL` 和 `TTS_VOICE`，使用原有模型渠道的 `audio/speech`。两项默认关闭，可各自开启，会产生额外调用。 |
+| 共享征名与投票 | 配好 `FEISHU_TENANT_KEY`，在回调配置中启用 `card.action.trigger` 并指向同一 webhook，核对发卡、更新原卡权限，再设 `FEISHU_CAMPAIGNS_ENABLED=true`。 |
+| 大肥鱼的小屋 | 设置 `FEISHU_TENANT_KEY`、`HOUSE_URL`（仅 HTTPS 站点源）。登记回调 `${HOUSE_URL}/house/oauth/callback`，开启网页应用和用户身份的在群查询权限。反向代理须避免记录回调查询参数。登录最长 30 分钟，重启后需重新登录。 |
+
+配置变更后重启。征集和小屋要求该群已有同租户事件记录。两者可以独立开关，不依赖每日联动。上线前按[设计与验收清单](docs/plans/2026-12-29-feishu-integration.md)在获授权的隔离群核对实际权限、回调、客户端和语音费用。
+
+语音费用估算可在 `.env` 填入渠道的 `TTS_PRICE_PER_MILLION_CHARS`（每百万字符）和 `ASR_PRICE_PER_MINUTE`（每分钟）。填写任一价格时同时填写 `VOICE_PRICE_CURRENCY`。价格留空时仅统计消耗，金额为 `null`。价格变更不会改写历史估算。
+
+#### 管理入口
+
+以下接口均需 `X-GM-Token`。以 `GET /gm/conversations` 返回的本地会话 ID 指定群。创建活动、安装标签页或菜单会改变真实群聊。
+
+- `POST /gm/conversations/{cid}/house` 提交 `{"entry":"link"}` 获取受保护的群入口。明确需要时可改为 `tab` 或 `menu`，先读取现有配置，遇到重名或无权限时使用链接。
+- `POST /gm/campaigns` 提交 `conversation_id`、`request_id`、`kind`、`title`、`deadline`。重试同一次操作须复用 8–64 位的请求标识。截止时间用未来 13 天内的 Unix 秒。征名用 `naming`，投票用 `vote` 并给出 2–8 个不同的 `options`。
+- `GET /gm/campaigns?conversation_id={cid}` 查看状态与截止待审的匿名投稿。用 `POST /gm/campaigns/{id}/finish` 提交 `conversation_id` 和 `entry_id`，空字符串表示不采用。投票自动统计。操作回执只给本人，群内仅更新原卡。
+- `GET /gm/conversations/{cid}/stickers` 查看本群教学，`DELETE /gm/conversations/{cid}/stickers/{sticker_id}` 停用指定贴纸。
+- `GET /gm/conversations/{cid}/deliveries` 核对消息投递，默认最近 100 条，可传 `limit` 至多 500 条。遇到 `uncertain` 先核对群记录，避免重复投递。已发内容在本地停止引用不会自动删除飞书消息。
+
+#### 分群验收指标
+
+三个只读接口均要求管理口令。估算和计数不包含原文、个人选票或音频。
+
+- `GET /gm/conversations/{cid}/campaign-metrics` 区分有效参与人数、去重后接受的回调、已确认发卡数、投递不明、成功更新和失败更新。点击回执的服务端耗时另见 `dafeiyu.metrics` 的 `campaign callback` 日志。
+- `GET /gm/conversations/{cid}/interaction-metrics` 统计近七天可用真人文字消息数、发言人数、当前有效表情数和获表情消息数。另列进程启动以来的插话数和获语言回应数。
+- `GET /gm/conversations/{cid}/voice-usage?days=7` 可查询最近 1–90 天语音请求。按日期、模型、币种、单价分组，记录调用、成功、耗时、字符和音频时长。命中缓存不计入请求。估算按实际发起的请求输入计算，含失败尝试，渠道的最低计费单位、阶梯价格和失败退款以账单为准。
 
 ### 可选的每日联动
 
@@ -85,6 +120,8 @@ uv run --frozen python -m uvicorn tests.preview_server:create_preview --factory 
 ```sh
 uv run --frozen python -m playwright install chromium
 uv run --frozen python -m tests.browser_smoke
+# 小屋使用自带的临时 ASGI 应用和模拟 OAuth，无需预先启动服务
+uv run --frozen python -m tests.house_browser_smoke
 ```
 
 截图写入本地 `.docs/preview/`（不入 Git），也可通过 `DAFEIYU_BROWSER_EXECUTABLE` 指定已有 Chromium。
@@ -129,6 +166,7 @@ uv run --frozen python -m dafeiyu.tools.reembed --help
 - [docs/decisions/](docs/decisions/)：已确认的架构与数据迁移决策。
 - [docs/plans/](docs/plans/)：复杂多阶段任务的历史/待办计划文档。
 - [每日经历、长期反思、日记与梦境的联动设计](docs/plans/2026-12-29-daily-life.md)（首版已实现，默认关闭）
+- [飞书群聊能力与互动设计](docs/plans/2026-12-29-feishu-integration.md)（四批首版已实现，真实群验收待进行）
 
 ## 对话运行指标
 

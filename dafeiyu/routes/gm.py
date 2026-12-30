@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from dafeiyu import __version__
 from dafeiyu.domain.consolidation import DiaryNotReady
 from dafeiyu.domain.image import image_type
+from dafeiyu.integrations.feishu_client import DeliveryRejected
 
 log = logging.getLogger("dafeiyu")
 JOURNAL_LIMIT = 200
@@ -103,6 +104,13 @@ async def help_info():
         "read": ["overview", "conversations", "state", "messages", "memories", "journal"],
         "actions": ["text", "image", "speak", "dream", "diary", "tick", "tick-all"],
         "group_status": "PATCH /gm/conversations/{conversation_id}/enabled",
+        "campaigns": "GET or POST /gm/campaigns",
+        "house": "POST /gm/conversations/{conversation_id}/house",
+        "interaction_metrics": "GET /gm/conversations/{conversation_id}/interaction-metrics",
+        "campaign_metrics": "GET /gm/conversations/{conversation_id}/campaign-metrics",
+        "voice_usage": "GET /gm/conversations/{conversation_id}/voice-usage",
+        "receipts": "GET /gm/conversations/{conversation_id}/deliveries",
+        "stickers": "GET /gm/conversations/{conversation_id}/stickers",
     }
 
 
@@ -255,11 +263,14 @@ async def send_image(
 async def speak(req: Request, body: SpeakRequest):
     c = req.app.state.container
     conversation_id, chat_id = await target(req, body.conversation_id)
-    reply, _ = await c.services.autonomous.proactive_speak(
-        conversation_id,
-        chat_id,
-        body.trigger.strip() or c.config.gm_default_speak_trigger,
-    )
+    try:
+        reply, _ = await c.services.autonomous.proactive_speak(
+            conversation_id,
+            chat_id,
+            body.trigger.strip() or c.config.gm_default_speak_trigger,
+        )
+    except DeliveryRejected as exc:
+        raise HTTPException(409, "当前群或素材已变化，或飞书已拒绝本次发言，请核对后重试") from exc
     return {"ok": True, "message": "主动发言已发送", "reply": reply}
 
 
@@ -311,3 +322,37 @@ async def tick(req: Request, body: Target):
 async def tick_all(req: Request):
     await req.app.state.container.services.autonomous.tick_all_conversations()
     return {"ok": True, "message": "已安排所有会话后台检查"}
+
+
+@router.get("/conversations/{conversation_id}/deliveries")
+async def deliveries(req: Request, conversation_id: int, limit: int = Query(100, ge=1, le=500)):
+    """Read-only receipts. Uncertain delivery never authorizes automatic resending."""
+    cid, _ = await target(req, conversation_id, local=True)
+    return {"deliveries": await req.app.state.container.message_repo.delivery_review(cid, limit)}
+
+
+@router.get("/conversations/{conversation_id}/voice-usage")
+async def voice_usage(req: Request, conversation_id: int, days: int = Query(7, ge=1, le=90)):
+    cid, _ = await target(req, conversation_id, local=True)
+    return {"usage": await req.app.state.container.services.delivery.voice_usage(cid, days)}
+
+
+@router.get("/conversations/{conversation_id}/campaign-metrics")
+async def campaign_metrics(req: Request, conversation_id: int):
+    cid, _ = await target(req, conversation_id, local=True)
+    return {"campaigns": await req.app.state.container.services.campaigns.metrics(cid)}
+
+
+@router.get("/conversations/{conversation_id}/interaction-metrics")
+async def interaction_metrics(req: Request, conversation_id: int):
+    cid, _ = await target(req, conversation_id, local=True)
+    container = req.app.state.container
+    counts = await container.message_repo.engagement(cid)
+    stats = container.runtime.interjections.get(cid)
+    return {
+        "last_seven_days": counts,
+        "since_startup": {
+            "interjections": stats.sent if stats else 0,
+            "answered": stats.answered if stats else 0,
+        },
+    }

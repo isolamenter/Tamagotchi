@@ -24,12 +24,15 @@ from dafeiyu.repositories.message_repo import MessageRepository
 from dafeiyu.repositories.sqlite import Database
 from dafeiyu.repositories.style_repo import StyleEmbeddingRepository
 from dafeiyu.repositories.system_repo import SystemRepository
-from dafeiyu.routes import feishu, gm, health, web
+from dafeiyu.routes import campaigns, feishu, gm, health, house, stickers, web
 from dafeiyu.runtime import RuntimeState
 from dafeiyu.services.autonomous_service import AutonomousService
+from dafeiyu.services.campaign_service import CampaignService
 from dafeiyu.services.consolidation_service import ConsolidationService
 from dafeiyu.services.daily_life_service import DailyLifeService
 from dafeiyu.services.delivery import DeliveryService
+from dafeiyu.services.feishu_events import FeishuEvents
+from dafeiyu.services.house_service import HouseService
 from dafeiyu.services.incoming import IncomingService
 from dafeiyu.services.memory_service import MemoryService
 from dafeiyu.services.observer_service import ObserverService
@@ -56,6 +59,9 @@ class AppServices:
     reflection: ReflectionService
     publication: PublicationService
     daily_life: DailyLifeService
+    campaigns: CampaignService
+    events: FeishuEvents
+    house: HouseService
 
 
 @dataclass
@@ -141,6 +147,7 @@ def build_container(config: AppConfig) -> AppContainer:
         style,
         autonomous,
     )
+    campaign_service = CampaignService(config, conversations, feishu_client, runtime)
     services = AppServices(
         reply,
         observer,
@@ -154,6 +161,9 @@ def build_container(config: AppConfig) -> AppContainer:
         reflection,
         publication,
         daily_life,
+        campaign_service,
+        FeishuEvents(config, conversations, reply),
+        HouseService(config, conversations, feishu_client, campaign_service),
     )
     return AppContainer(
         config,
@@ -195,6 +205,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 container.services.style.initialization_error = type(exc).__name__
                 log.warning("Style index unavailable: %s", type(exc).__name__)
 
+        await container.services.events.prepare_startup()
+        container.runtime.spawn(container.services.events.run_loop())
+        container.runtime.spawn(container.services.campaigns.run_loop())
         container.runtime.spawn(initialize_style())
         container.runtime.spawn(container.services.autonomous.run_loop())
         try:
@@ -221,13 +234,17 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     @app.middleware("http")
     async def private_responses(request, call_next):
         response = await call_next(request)
-        if request.url.path.startswith("/gm/"):
+        if request.url.path.startswith(("/gm/", "/house")):
+            response.headers["Referrer-Policy"] = "no-referrer"
             response.headers["Cache-Control"] = "no-store"
         return response
 
     app.include_router(health.router)
     app.include_router(feishu.router)
     app.include_router(gm.router)
+    app.include_router(campaigns.router)
+    app.include_router(stickers.router)
+    app.include_router(house.router)
     app.include_router(web.router)
     app.mount("/static", StaticFiles(directory=Path(__file__).parent / "web"), name="static")
     return app

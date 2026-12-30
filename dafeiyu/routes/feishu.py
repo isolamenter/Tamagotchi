@@ -36,7 +36,7 @@ async def feishu_webhook(req: Request, background: BackgroundTasks):
         try:
             body = json.loads(container.feishu.decrypt(raw["encrypt"]))
         except Exception:
-            log.exception("decrypt failed")
+            log.warning("decrypt failed")
             return JSONResponse({"code": 400}, status_code=400)
     else:
         body = raw
@@ -60,13 +60,26 @@ async def feishu_webhook(req: Request, background: BackgroundTasks):
         log.warning("verification token mismatch")
         return JSONResponse({"code": 401}, status_code=401)
 
-    event_id = header.get("event_id")
-    event_type = header.get("event_type")
-
-    if event_id and await container.system_repo.check_and_register_event(event_id):
-        return {"code": 0}
-
-    if event_type == "im.message.receive_v1":
-        background.add_task(container.services.reply.handle_message_event, body.get("event") or {})
-
+    config = container.config
+    tenant = header.get("tenant_key")
+    if (
+        header.get("app_id") != config.feishu_app_id
+        or not isinstance(tenant, str)
+        or not tenant.strip()
+        or len(tenant) > 256
+        or (config.feishu_tenant_key and tenant != config.feishu_tenant_key)
+    ):
+        return JSONResponse({"code": 401}, status_code=401)
+    event = body.get("event")
+    if not isinstance(event, dict) or not all(
+        isinstance(header.get(key), str) and 0 < len(header[key]) <= 256
+        for key in ("event_id", "event_type")
+    ):
+        return JSONResponse({"code": 400}, status_code=400)
+    services = container.services
+    if header["event_type"] == "card.action.trigger":
+        return await services.campaigns.callback(header, event)
+    key = await services.events.accept(header, event)
+    if key:
+        background.add_task(services.events.process, key)
     return {"code": 0}

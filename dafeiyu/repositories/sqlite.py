@@ -1,11 +1,23 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA_VERSION = 3
+
+
+async def run_io(operation):
+    # Cancelling an asyncio waiter does not stop SQLite in its worker thread.
+    # Close its connection before runtime shutdown returns to the caller.
+    task = asyncio.create_task(asyncio.to_thread(operation))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
 
 
 class Database:

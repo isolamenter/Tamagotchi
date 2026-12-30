@@ -1,0 +1,97 @@
+:root {
+  color-scheme: light;
+  --ink: #123859;
+  --quiet: #48677a;
+  --sea: #006976;
+  --line: #c9e0e4;
+  --sky: #d7f3f4;
+  --paper: #f4fafb;
+  --story: "Songti SC", "Noto Serif CJK SC", SimSun, serif;
+  color: var(--ink);
+  background: var(--paper);
+  font: 16px/1.6 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+* { box-sizing: border-box }
+body, h1, h2, h3, p { margin: 0 }
+[hidden] { display: none !important }
+.wrap { width: min(940px, 92%); margin: auto }
+header { background: var(--sky) }
+header .wrap {
+  display: flex; flex-direction: column; justify-content: center;
+  position: relative; min-height: 154px; padding-block: 18px;
+}
+header img { position: absolute; bottom: 0; right: 0; width: min(40%, 374px) }
+h1, h2, h3 { line-height: 1.4; font-family: var(--story) }
+h1 { font-size: clamp(26px, 4vw, 42px); letter-spacing: .07em }
+#identity { margin-top: 8px; max-width: 58%; overflow-wrap: anywhere }
+button, .login, input, select { font: inherit; color: inherit; accent-color: var(--sea) }
+button, .login {
+  display: inline-block; background: none; cursor: pointer; border: none;
+  padding: 9px 12px; min-height: 44px; color: var(--sea);
+  text-decoration: none; font-weight: 600; border-radius: 8px;
+}
+button:hover { background-color: #e6f4f5 }
+:focus-visible { outline: 3px solid #af6100; outline-offset: 2px }
+.login, .save { color: white; background: var(--sea); padding-inline: 22px }
+.login:hover, .save:hover { background: var(--ink) }
+button:disabled { opacity: .55; cursor: wait }
+nav {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+  border-bottom: 1px solid var(--line); padding-block: 12px;
+}
+nav button { color: var(--quiet); white-space: nowrap }
+nav button:last-child { margin-left: auto }
+nav [aria-current] { color: var(--ink); background: #ffdc98 }
+main { padding: 30px 0 90px; overflow-wrap: anywhere }
+h2 { font-size: 26px; margin-bottom: 20px }
+h3 { font-size: 21px; margin-bottom: 10px }
+p + * { margin-top: 12px }
+small, #identity, .quiet { color: var(--quiet); font-size: 14px }
+#notice:not(:empty) {
+  margin: 16px 0 0; padding: .8em 1em; color: var(--ink); background: var(--sky);
+  border-left: 4px solid var(--sea);
+}
+.layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(245px, 1fr); gap: 38px }
+section { min-width: 0 }
+article { border-top: 1px solid var(--line); padding-block: 22px }
+article:first-of-type { border-top: 0; padding-top: 0 }
+time { display: block; color: var(--sea); font-size: 14px; margin-bottom: 6px }
+.story { max-width: 700px; font: 19px/1.95 var(--story); white-space: pre-line }
+.story img {
+  float: right; width: min(195px, 40%); margin: 0 0 1em 1em;
+  border: 6px solid white; border-radius: 5px; box-shadow: 0 2px 9px #1238591a;
+}
+.story article { display: flow-root }
+.story audio { width: min(340px, 100%); height: 40px; display: block; margin-top: 15px }
+aside { border-left: 1px dashed #8cbac1; padding-left: 28px }
+aside section + section { margin-top: 36px }
+aside button { padding-inline: 0 }
+aside h2 { font-size: 21px; margin-bottom: 16px }
+aside h3 { font-family: inherit; font-size: 17px }
+aside article { padding-block: 14px }
+.result { white-space: pre-wrap; font-size: 18px; font-weight: 600 }
+form, .personal { max-width: 640px }
+form { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-block: 14px }
+input:not([type="checkbox"]), select {
+  min-width: 0; max-width: 100%; flex: 1 1 200px; min-height: 44px; padding: 8px;
+  background: white; border: 1px solid #83a4af; border-radius: 6px;
+}
+form label { width: 100%; display: flex; gap: 12px; padding: 8px 0 }
+input[type="checkbox"] { width: 20px; height: 20px; flex-shrink: 0 }
+.personal h2:not(:first-child) { margin-top: 34px }
+.personal article { padding-top: 14px }
+.personal article p { font-size: 18px }
+summary { cursor: pointer; color: var(--sea); min-height: 44px; padding-block: 8px }
+@media (max-width: 710px) {
+  header .wrap { min-height: 116px }
+  header img { width: 36% }
+  #identity { max-width: 62%; margin-top: 6px; font-size: 13px }
+  nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; padding-block: 6px }
+  nav button { padding: 6px 2px; font-size: 15px }
+  nav button:last-child { margin-left: 0 }
+  main { padding-top: 22px }
+  .layout { display: block }
+  h2 { font-size: 23px }
+  .story { font-size: 18px; line-height: 1.85 }
+  aside { border: none; padding: 22px 0; border-top: 1px dashed #8cbac1 }
+}

@@ -135,6 +135,8 @@ def decide(
         )
     ):
         action = "silent"
+    if len({r.get("thread_id", "") for r in targets}) > 1:
+        action = "silent"
     if audience in ("other", "unclear") or data["topic_state"] != "ongoing":
         action = "silent"
     if action == "invite" and (

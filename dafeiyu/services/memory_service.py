@@ -83,12 +83,18 @@ class MemoryService:
             )
 
     async def recall_relevant_cards(
-        self, conversation_id: int, query: str, k: int = 6, subject_ids=None
+        self,
+        conversation_id: int,
+        query: str,
+        k: int = 6,
+        subject_ids=None,
+        *,
+        expected_revision=None,
     ) -> list[dict]:
         if not query.strip():
             return []
         try:
-            if not await self.memory_repo.group_active(conversation_id):
+            if not await self.memory_repo.group_active(conversation_id, expected_revision):
                 return []
             q_vec = await self.llm.embed_text(query, purpose="retrieval_query")
         except Exception as exc:
@@ -113,13 +119,18 @@ class MemoryService:
         subject_ids: set[str] | None = None,
         *,
         people: dict[str, str] | None = None,
+        expected_revision: int | None = None,
     ) -> str:
         if people is None:
             people = {}
         cards_by_id: dict[int, dict] = {}
         if query.strip():
             relevant = await self.recall_relevant_cards(
-                conversation_id, query, k=k_relevant, subject_ids=subject_ids or set()
+                conversation_id,
+                query,
+                k=k_relevant,
+                subject_ids=subject_ids or set(),
+                expected_revision=expected_revision,
             )
             for card in relevant:
                 cards_by_id[card["id"]] = card
@@ -156,7 +167,10 @@ class MemoryService:
         compress_fail_count: int,
         new_until_id: int,
         rows: list[dict],
+        expected_revision: int | None = None,
     ) -> None:
+        if not await self.memory_repo.group_active(conversation_id, expected_revision):
+            return
         next_fail_count = await self.memory_repo.handle_compress_failure(
             conversation_id, compress_fail_count, new_until_id
         )
@@ -196,7 +210,7 @@ class MemoryService:
                 if (row.get("content") or "").strip()
             ]
             inserted = await self.memory_repo.save_compressed_cards(
-                conversation_id, fallback, new_until_id
+                conversation_id, fallback, new_until_id, expected_revision=expected_revision
             )
             self.schedule_embeddings(inserted)
         else:
@@ -208,6 +222,7 @@ class MemoryService:
 
     async def compress_conversation_memory(self, conversation_id: int) -> None:
         async with self.runtime.compress_lock(conversation_id):
+            visibility = await self.memory_repo.current_revision(conversation_id)
             (
                 _summary_until_id,
                 compress_fail_count,
@@ -280,7 +295,7 @@ class MemoryService:
                     offset += take
             cards_raw = []
             for chunk in chunks:
-                if not await self.memory_repo.group_active(conversation_id):
+                if not await self.memory_repo.group_active(conversation_id, visibility):
                     return
                 user_msg = self.config.compress_user_message_template.format(chunk=chunk)
 
@@ -306,7 +321,7 @@ class MemoryService:
                         type(exc).__name__,
                     )
                     await self._record_compress_failure(
-                        conversation_id, compress_fail_count, new_until_id, to_compress
+                        conversation_id, compress_fail_count, new_until_id, to_compress, visibility
                     )
                     return
 
@@ -372,7 +387,7 @@ class MemoryService:
                         type(exc).__name__,
                     )
                     await self._record_compress_failure(
-                        conversation_id, compress_fail_count, new_until_id, to_compress
+                        conversation_id, compress_fail_count, new_until_id, to_compress, visibility
                     )
                     return
 
@@ -380,15 +395,21 @@ class MemoryService:
 
             try:
                 inserted = await self.memory_repo.save_compressed_cards(
-                    conversation_id, cards_raw, new_until_id, allow_empty=not cards_raw
+                    conversation_id,
+                    cards_raw,
+                    new_until_id,
+                    allow_empty=not cards_raw,
+                    expected_revision=visibility,
                 )
             except Exception:
+                if not await self.memory_repo.group_active(conversation_id, visibility):
+                    return
                 log.exception(
                     "failed to save compressed cards for conversation %d",
                     conversation_id,
                 )
                 await self._record_compress_failure(
-                    conversation_id, compress_fail_count, new_until_id, to_compress
+                    conversation_id, compress_fail_count, new_until_id, to_compress, visibility
                 )
                 return
 
@@ -401,7 +422,7 @@ class MemoryService:
                     len(cards_raw),
                 )
                 await self._record_compress_failure(
-                    conversation_id, compress_fail_count, new_until_id, to_compress
+                    conversation_id, compress_fail_count, new_until_id, to_compress, visibility
                 )
                 return
 

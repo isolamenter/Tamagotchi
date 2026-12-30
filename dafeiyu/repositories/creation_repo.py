@@ -1,8 +1,9 @@
 """Group-local works and a durable, independent ledger for use and invitations."""
 
 from dafeiyu.domain.creations import relevant
-from dafeiyu.domain.publication import publishable
+from dafeiyu.domain.publication import publishable, withdraws
 from dafeiyu.domain.reflection import active
+from dafeiyu.repositories.campaign_repo import adopted_works, available_work
 from dafeiyu.repositories.conversation_repo import active_group
 from dafeiyu.repositories.reflection_repo import HUMAN, read, write
 
@@ -18,7 +19,7 @@ def _available(state, marks, now):
         dict(
             i,
             outcome=marks["invitations"].get(i["invite_id"]),
-            published=marks["published"].get(i["id"]),
+            published=marks["published"].get(i["id"]) or marks.get("used", {}).get(i["id"]),
         )
         for i in active(state.get("items", []), now)
         if i["id"] not in marks["withdrawn"]
@@ -38,8 +39,10 @@ def save_creations(conn, cid, items, until, now):
     write(conn, f"creations:{cid}", dict(schema=1, until=until, items=items))
 
 
-def public_creations(conn, cid, now):
-    _, recent = relevant(load_creations(conn, cid, now), "", now)
+def public_creations(conn, cid, now, *, scope=None):
+    items = load_creations(conn, cid, now)
+    items.extend(adopted_works(conn, cid, scope=scope, writing=True))
+    _, recent = relevant(items, "", now)
     return [
         dict(
             id=i["id"],
@@ -47,6 +50,7 @@ def public_creations(conn, cid, now):
             title=i["title"],
             summary=i["summary"],
             expires=i["expires"],
+            ts=i["ts"],
             refs=[e["id"] for e in i["evidence"]],
         )
         for i in recent
@@ -68,6 +72,9 @@ def mark_published(conn, cid, ids, message_id, now):
 
 def _hints(items, query, now, invite):
     named, recent = relevant(items, query, now)
+    # An approved card is only offered in conversation when the question
+    # actually names it. No ambient suggestions, even on opening day.
+    recent = [i for i in recent if not i["id"].startswith("CN")]
     if invite:
         wish = next(
             (i for i in recent if i["invitation"] and not i["outcome"]),
@@ -107,35 +114,53 @@ def _hints(items, query, now, invite):
         )
 
 
-def group_context(db, cid, reflections, version, query, now, invite):
+def group_context(db, cid, reflections, version, query, now, invite, config):
     """Check all new originals, including other speakers' corrections to shared work."""
     with db.connect() as conn:
         conn.execute("BEGIN")
         state = read(conn, f"reflection:{cid}")
         if state.get("version", 0) != version or not active_group(conn, cid):
             return [], None
-        creations = read(conn, f"creations:{cid}")
+        creations = read(conn, f"creations:{cid}") if config.daily_life_enabled else {}
         marks = _ledger(conn, cid)
-        extras = list(_hints(_available(creations, marks, now), query, now, invite))
+        items = _available(creations, marks, now)
+        if config.feishu_campaigns_enabled and query and not withdraws(query, "creation"):
+            items.extend(
+                adopted_works(conn, cid, scope=[config.feishu_app_id, config.feishu_tenant_key])
+            )
+        extras = list(_hints(items, query, now, invite))
+        # Card adoption and withdrawal are checked against the persisted entry,
+        # not the cursor for model-proposed creations or private reflections.
+        if not config.daily_life_enabled:
+            return extras, {}
         checks = read(conn, f"reflection_checks:{cid}")
         cursors = [
             max(state["until"], checks.get(i["id"], 0)) for i in reflections if not i["subject"]
         ]
-        cursors.extend(max(creations["until"], marks["checked"].get(i["id"], 0)) for i in extras)
+        cursors.extend(
+            max(creations["until"], marks["checked"].get(i["id"], 0))
+            for i in extras
+            if not i["id"].startswith("CN")
+        )
         if not cursors:
-            return [], {}
+            return extras, {}
         rows = conn.execute(
             f"""SELECT id,substr(evidence_text,1,1201) FROM messages
             WHERE conversation_id=? AND id>? AND {HUMAN} ORDER BY id LIMIT 21""",
             (cid, min(cursors)),
         ).fetchall()
         if len(rows) > 20 or sum(len(r[1]) for r in rows) > 1200:
-            return [], None
+            return [item for item in extras if item["id"].startswith("CN")], None
         return extras, {str(r[0]): r[1] for r in rows}
 
 
 def review_creations(conn, cid, hints):
-    candidates = [i for i in hints.items.values() if "creation" in i]
+    hints.used = [
+        i for i in hints.used if not i["id"].startswith("CN") or available_work(conn, cid, i["id"])
+    ]
+    candidates = [
+        i for i in hints.items.values() if "creation" in i and not i["id"].startswith("CN")
+    ]
     if not candidates:
         return
     marks = _ledger(conn, cid)
@@ -171,10 +196,20 @@ def review_creations(conn, cid, hints):
     write(conn, f"creation_marks:{cid}", marks)
 
 
-def record_creations(db, cid, ids, reason, now, version):
+def record_creations(db, cid, ids, reason, now, version, *, scope=None):
     """Reserve before the network call. Only a definite rejection releases an invitation."""
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        card_ids = {key for key in ids if key.startswith("CN")}
+        if card_ids and reason == "uncertain":
+            approved = {i["id"] for i in adopted_works(conn, cid, scope=scope)}
+            if not card_ids <= approved:
+                raise ValueError("adopted name unavailable")
+        # The reply's published_refs retain each card source. Chat cannot write
+        # back into the campaign or alter the approval's visibility/version.
+        ids = [key for key in ids if key not in card_ids]
+        if not ids:
+            return
         marks = _ledger(conn, cid)
         state = read(conn, f"creations:{cid}")
         items = _available(state, marks, now)
@@ -211,7 +246,9 @@ def record_creations(db, cid, ids, reason, now, version):
                 if invite:
                     marks["invitations"][key] = reason
                 if item:
-                    marks["published"][item["id"]] = dict(
+                    # A direct mention is a use, never a replacement for a
+                    # previous public diary/dream receipt.
+                    marks.setdefault("used", {})[item["id"]] = dict(
                         sent=reason["sent"], revision=item["revision"], at=now
                     )
         write(conn, f"creation_marks:{cid}", marks)

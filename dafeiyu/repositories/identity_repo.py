@@ -6,13 +6,40 @@ import logging
 
 from dafeiyu.domain.conversation import prompt_person, spoken_name
 from dafeiyu.domain.reply import INTENT_GUIDANCE, REPLY_MODES, ConversationDecision
+from dafeiyu.integrations.feishu_client import DeliveryRejected
+from dafeiyu.repositories.conversation_repo import active_group
 from dafeiyu.repositories.sqlite import Database
+from dafeiyu.repositories.visibility import (
+    ALIAS_VISIBLE,
+    CONTEXT,
+    MEMORY_VISIBLE,
+    ORIGINAL,
+    PUBLIC,
+    publication_blocked,
+    revision,
+)
 
 log = logging.getLogger("dafeiyu")
 
-HUMAN_SOURCES = (
-    "role='user' AND source IN ('direct','observer','imported') AND content_kind IN ('text','post')"
-)
+HUMAN_SOURCES = f"{ORIGINAL} AND role='user' AND source IN ('direct','observer','imported') AND content_kind IN ('text','post')"
+
+
+def restricted_authors(conn, cid):
+    return [
+        key.split(":", 2)[2]
+        for (key,) in conn.execute(
+            "SELECT key FROM sys_cache WHERE key GLOB ? AND json_extract(val,'$.no_public')=1",
+            (f"member:{cid}:*",),
+        )
+    ]
+
+
+def same_scope(rows):
+    """Never mix a private analysis request and material for a public story."""
+    for n, row in enumerate(rows):
+        if row["allow_public"] != rows[0]["allow_public"]:
+            return rows[:n]
+    return rows
 
 
 class IdentityRepository:
@@ -20,6 +47,18 @@ class IdentityRepository:
 
     def __init__(self, db: Database):
         self.db = db
+
+    async def can_review(self, cid: int, version: int, *, public: bool = True) -> bool:
+        def read():
+            with self.db.connect() as conn:
+                conn.execute("BEGIN")
+                return (
+                    active_group(conn, cid)
+                    and revision(conn, cid) == version
+                    and (not public or not publication_blocked(conn, cid))
+                )
+
+        return await asyncio.to_thread(read)
 
     async def begin_attempt(
         self,
@@ -35,6 +74,8 @@ class IdentityRepository:
         def write():
             with self.db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if not active_group(conn, cid) or publication_blocked(conn, cid):
+                    return None
                 conn.execute(
                     "INSERT INTO consolidation_state(conversation_id) VALUES(?) ON CONFLICT DO NOTHING",
                     (cid,),
@@ -88,6 +129,8 @@ class IdentityRepository:
                     "WHERE conversation_id=?",
                     (state["run_date"], state["target_id"], state["calls_today"] + 1, now, cid),
                 )
+                state["visibility"] = revision(conn, cid)
+                state["private_authors"] = restricted_authors(conn, cid)
                 return state
 
         return await asyncio.to_thread(write)
@@ -98,7 +141,7 @@ class IdentityRepository:
                 return [
                     dict(r)
                     for r in conn.execute(
-                        f"SELECT * FROM messages WHERE conversation_id=? AND id>? AND id<=? AND {HUMAN_SOURCES} "
+                        f"SELECT *, {PUBLIC} AS allow_public FROM messages WHERE conversation_id=? AND id>? AND id<=? AND {HUMAN_SOURCES} "
                         "ORDER BY id LIMIT ?",
                         (cid, state["until_id"], state["target_id"], limit),
                     )
@@ -120,7 +163,9 @@ class IdentityRepository:
                     "SELECT id,subject_open_id,alias,status,evidence,created_at FROM ("
                     "SELECT *,ROW_NUMBER() OVER(PARTITION BY subject_open_id,alias "
                     "ORDER BY (status='uncertain'),id DESC) AS rn FROM identity_aliases "
-                    "WHERE conversation_id=?" + scope + ") WHERE rn=1 ORDER BY id DESC LIMIT 100",
+                    "WHERE conversation_id=?"
+                    + scope
+                    + f") WHERE rn=1 AND {ALIAS_VISIBLE} ORDER BY id DESC LIMIT 100",
                     args,
                 ).fetchall()
             # Latest assertion per (stable ID, alias); other aliases retain their history.
@@ -169,7 +214,7 @@ class IdentityRepository:
             with self.db.connect() as conn:
                 rows = conn.execute(
                     "SELECT id, content, ts, source FROM messages "
-                    "WHERE conversation_id=? AND role='assistant' "
+                    f"WHERE conversation_id=? AND role='assistant' AND {CONTEXT} "
                     "AND source IN ('direct','proactive') AND ts>? "
                     "ORDER BY id DESC LIMIT ?",
                     (cid, since_ts, limit),
@@ -210,7 +255,7 @@ class IdentityRepository:
                 card_expiry = None
             if card.get("profile_key"):
                 active = conn.execute(
-                    "SELECT id,what,confidence,profile_category,expires_at,evidence,reporter_ids,source_until_id FROM memories WHERE conversation_id=? AND subject_ids=? AND profile_key=? AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at>?)",
+                    f"SELECT id,what,confidence,profile_category,expires_at,evidence,reporter_ids,source_until_id FROM memories WHERE conversation_id=? AND {MEMORY_VISIBLE} AND subject_ids=? AND profile_key=? AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at>?)",
                     (cid, json.dumps(card["subject_ids"]), card["profile_key"], now),
                 ).fetchall()
                 identical = next(
@@ -322,6 +367,12 @@ class IdentityRepository:
                     "SELECT until_id,next_offset FROM consolidation_state WHERE conversation_id=?",
                     (cid,),
                 ).fetchone()
+                if (
+                    not active_group(conn, cid)
+                    or publication_blocked(conn, cid)
+                    or revision(conn, cid) != state.get("visibility", 0)
+                ):
+                    raise ValueError("source permissions changed")
                 if (current["until_id"], current["next_offset"]) != (
                     state["until_id"],
                     state["next_offset"],
@@ -381,6 +432,7 @@ class IdentityRepository:
         prompt: str,
         pending_topic: str = "",
         hints=None,
+        expected_revision: int | None = None,
     ) -> ConversationDecision:
         """One bounded semantic decision; no other people's facts in the input."""
         aliases = await self.aliases(cid)
@@ -426,6 +478,10 @@ class IdentityRepository:
         )
         candidates.discard("")
         payload["candidate_ids"] = sorted(candidates)
+        if expected_revision is not None and not await self.can_review(
+            cid, expected_revision, public=False
+        ):
+            raise DeliveryRejected("context changed before decision")
         try:
             raw = await asyncio.wait_for(
                 llm.chat_json(

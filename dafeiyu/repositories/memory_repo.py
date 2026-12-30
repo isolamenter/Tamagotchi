@@ -8,20 +8,10 @@ import time
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.memory import MemoryDomain
 from dafeiyu.repositories.conversation_repo import active_group
-from dafeiyu.repositories.sqlite import Database
+from dafeiyu.repositories.sqlite import Database, run_io
+from dafeiyu.repositories.visibility import CONTEXT, MEMORY_VISIBLE, revision, visible
 
 log = logging.getLogger("dafeiyu")
-
-
-async def _embedding_io(operation):
-    # Cancelling an asyncio waiter does not stop SQLite in its worker thread.
-    # Close its connection before runtime shutdown returns to the caller.
-    task = asyncio.create_task(asyncio.to_thread(operation))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await task
-        raise
 
 
 class MemoryRepository:
@@ -57,7 +47,7 @@ class MemoryRepository:
             with self.db.connect() as conn:
                 rows = conn.execute(
                     "SELECT DISTINCT m.* FROM memories m, json_each(m.subject_ids) s "
-                    "WHERE m.conversation_id=? AND s.value IN ("
+                    "WHERE m.conversation_id=? AND NOT EXISTS (SELECT 1 FROM sys_cache WHERE key='paused:' || m.id) AND s.value IN ("
                     + ",".join("?" for _ in subjects)
                     + ") "
                     "AND m.superseded_by IS NULL AND (m.expires_at IS NULL OR m.expires_at>COALESCE(?,unixepoch())) "
@@ -74,7 +64,7 @@ class MemoryRepository:
             with self.db.connect() as conn:
                 conn.executemany(
                     "INSERT INTO memory_embeddings(memory_id,provider,model,dimension,content,vec,updated_at) "
-                    "SELECT id,?,?,?,?,?,? FROM memories WHERE id=? AND superseded_by IS NULL "
+                    f"SELECT id,?,?,?,?,?,? FROM memories WHERE id=? AND {MEMORY_VISIBLE} AND superseded_by IS NULL "
                     "AND (expires_at IS NULL OR expires_at > unixepoch()) "
                     "ON CONFLICT(memory_id) DO UPDATE SET "
                     "provider=excluded.provider,model=excluded.model,dimension=excluded.dimension,"
@@ -93,7 +83,7 @@ class MemoryRepository:
                     ],
                 )
 
-        await _embedding_io(write)
+        await run_io(write)
 
     async def store_embedding(self, memory_id: int, content: str, vec: list[float]) -> None:
         await self.store_embeddings([(memory_id, content, vec)])
@@ -120,7 +110,7 @@ class MemoryRepository:
                 total, ready = conn.execute(
                     "SELECT COUNT(*), COUNT(e.memory_id) FROM memories m "
                     "LEFT JOIN memory_embeddings e ON e.memory_id=m.id AND e.provider=? AND e.model=? "
-                    "WHERE m.superseded_by IS NULL AND (m.expires_at IS NULL OR m.expires_at > unixepoch())",
+                    f"WHERE {MEMORY_VISIBLE} AND m.superseded_by IS NULL AND (m.expires_at IS NULL OR m.expires_at > unixepoch())",
                     (self.config.llm_provider, self.config.embed_model),
                 ).fetchone()
             return {"total": total, "ready": ready, "pending": total - ready}
@@ -159,7 +149,7 @@ class MemoryRepository:
             rows = conn.execute(
                 "SELECT e.memory_id, e.vec, c.* "
                 "FROM memory_embeddings e JOIN memories c ON c.id = e.memory_id "
-                "WHERE c.conversation_id = ? AND c.superseded_by IS NULL AND (c.expires_at IS NULL OR c.expires_at > unixepoch()) AND e.provider = ? AND e.model = ? AND e.dimension = ? "
+                f"WHERE c.conversation_id = ? AND {MEMORY_VISIBLE} AND c.superseded_by IS NULL AND (c.expires_at IS NULL OR c.expires_at > unixepoch()) AND e.provider = ? AND e.model = ? AND e.dimension = ? "
                 + subject_filter
                 + " ORDER BY e.memory_id DESC LIMIT ?",
                 (
@@ -225,7 +215,7 @@ class MemoryRepository:
         with self.db.connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM memories "
-                "WHERE conversation_id = ? AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at > unixepoch()) ORDER BY id DESC LIMIT ?",
+                f"WHERE conversation_id = ? AND {MEMORY_VISIBLE} AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at > unixepoch()) ORDER BY id DESC LIMIT ?",
                 (conversation_id, n),
             ).fetchall()
         return [
@@ -274,10 +264,19 @@ class MemoryRepository:
     ) -> list[dict]:
         return await asyncio.to_thread(self._list_cards, conversation_id, limit, before_id)
 
-    async def group_active(self, cid):
+    async def current_revision(self, cid):
+        def read():
+            with self.db.connect() as conn:
+                return revision(conn, cid)
+
+        return await run_io(read)
+
+    async def group_active(self, cid, expected_revision=None):
         def check():
             with self.db.connect() as conn:
-                return active_group(conn, cid)
+                return active_group(conn, cid) and (
+                    expected_revision is None or revision(conn, cid) == expected_revision
+                )
 
         return await asyncio.to_thread(check)
 
@@ -286,11 +285,16 @@ class MemoryRepository:
             with self.db.connect() as conn:
                 marks = ",".join("?" for _ in ids)
                 rows = conn.execute(
-                    f"SELECT DISTINCT conversation_id FROM memories WHERE id IN ({marks})", ids
+                    f"SELECT conversation_id FROM memories WHERE id IN ({marks}) AND {MEMORY_VISIBLE}",
+                    ids,
                 ).fetchall()
-                return len(rows) == 1 and active_group(conn, rows[0][0])
+                return (
+                    len(rows) == len(ids)
+                    and len({r[0] for r in rows}) == 1
+                    and active_group(conn, rows[0][0])
+                )
 
-        return await _embedding_io(check)
+        return await run_io(check)
 
     def _get_compress_context(self, conversation_id: int) -> tuple[int, int, float, list[dict]]:
         with self.db.connect() as conn:
@@ -307,7 +311,7 @@ class MemoryRepository:
             rows = conn.execute(
                 "SELECT m.*, p.val AS parent FROM messages m "
                 "LEFT JOIN sys_cache p ON p.key='parent:' || m.conversation_id || ':' || m.id "
-                "WHERE m.conversation_id = ? AND m.id > ? ORDER BY m.id LIMIT ?",
+                f"WHERE m.conversation_id = ? AND {CONTEXT} AND m.id > ? ORDER BY m.id LIMIT ?",
                 (
                     conversation_id,
                     summary_until_id,
@@ -318,7 +322,16 @@ class MemoryRepository:
             summary_until_id,
             compress_fail_count,
             last_compress_attempt,
-            [{**dict(row), "parent": json.loads(row["parent"] or "{}")} for row in rows],
+            [
+                {
+                    **dict(row),
+                    "parent": json.loads(row["parent"] or "{}"),
+                    "content": row["evidence_text"]
+                    if row["role"] == "user" and row["evidence_text"] is not None
+                    else row["content"],
+                }
+                for row in rows
+            ],
         )
 
     async def get_compress_context(
@@ -333,10 +346,24 @@ class MemoryRepository:
         new_until_id: int,
         *,
         allow_empty: bool = False,
+        expected_revision: int | None = None,
     ) -> list[tuple[int, dict]]:
         inserted = []
         now = time.time()
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if expected_revision is not None and expected_revision != revision(
+                conn, conversation_id
+            ):
+                raise ValueError("compression sources changed")
+            if not active_group(conn, conversation_id) or any(
+                not visible(conn, conversation_id, e["message_id"])
+                for card in cards_raw
+                if isinstance(card, dict)
+                for e in card.get("evidence", [])
+                if e.get("message_id")
+            ):
+                raise ValueError("stale compression")
             for card in cards_raw:
                 if not isinstance(card, dict):
                     continue
@@ -384,6 +411,7 @@ class MemoryRepository:
         new_until_id: int,
         *,
         allow_empty: bool = False,
+        expected_revision: int | None = None,
     ) -> list[tuple[int, dict]]:
         return await asyncio.to_thread(
             self._save_compressed_cards,
@@ -391,6 +419,7 @@ class MemoryRepository:
             cards_raw,
             new_until_id,
             allow_empty=allow_empty,
+            expected_revision=expected_revision,
         )
 
     def _handle_compress_failure(

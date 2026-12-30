@@ -5,9 +5,11 @@ import json
 import logging
 import time
 from dataclasses import replace
+from weakref import WeakValueDictionary
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext, spoken_name
+from dafeiyu.domain.feishu_content import message_body, post_parts
 from dafeiyu.domain.reply import ConversationDecision, GeneratedReply, reply_json_schema
 from dafeiyu.integrations.feishu_client import DeliveryRejected
 from dafeiyu.integrations.llm_client import ContentBlockedError, LLMClient
@@ -44,14 +46,11 @@ class ReplyService:
         autonomous: AutonomousService,
     ):
         self.autonomous = autonomous
+        self.parse_locks = WeakValueDictionary()
         self.config, self.runtime, self.context = config, runtime, context
         self.conversations, self.messages, self.system = conversations, messages, system
         self.memory, self.observer, self.incoming = memory, observer, incoming
         self.delivery, self.llm, self.style = delivery, llm, style
-
-    async def _require_active(self, cid: int) -> None:
-        if not await self.conversations.is_active_group(cid):
-            raise DeliveryRejected("inactive group")
 
     async def _recall(
         self,
@@ -62,6 +61,7 @@ class ReplyService:
         people: dict[str, str],
         state: dict,
         quoted_contexts: list[str],
+        visibility: int,
     ) -> tuple[str, ConversationDecision]:
         subjects = {item.sender_open_id for item in items if item.sender_open_id}
         subjects.update(m["open_id"] for item in items for m in item.mentions)
@@ -79,7 +79,7 @@ class ReplyService:
             speakers = {item.sender_open_id for item in items}
             reflection = self.autonomous.reflection
             hints = await reflection.candidates(conversation_id, speakers, query)
-            await self._require_active(conversation_id)
+            await self.messages.check_inputs(conversation_id, visibility, items)
             decision = await self.memory.identities.decide_conversation(
                 conversation_id,
                 self.llm,
@@ -98,6 +98,7 @@ class ReplyService:
                 history,
                 subjects,
                 prompt=self.config.dialogue_decision_prompt,
+                expected_revision=visibility,
                 pending_topic=pending_topic,
                 hints=hints,
                 timeout=float(
@@ -115,12 +116,13 @@ class ReplyService:
                     reflection_version=hints.version if note else None,
                 )
         self._timing(conversation_id, "decision", started)
-        await self._require_active(conversation_id)
+        await self.messages.check_inputs(conversation_id, visibility, items)
         started = time.monotonic()
         if decision.need_memory:
             recall = await self.memory.build_recall_block(
                 conversation_id,
                 query=decision.memory_query or query,
+                expected_revision=visibility,
                 subject_ids=decision.subject_ids,
                 people=people,
             )
@@ -142,7 +144,38 @@ class ReplyService:
         if not parent_id:
             return ""
         parent = await self.messages.find_by_source_message_id(conversation_id, parent_id)
-        if not parent or not (parent.get("content") or "").strip():
+        if not parent:
+            chat = self.runtime.chat_ids.get(conversation_id)
+            if (
+                not chat
+                or await self.system.get_sys_cache(f"media:{conversation_id}:{parent_id}")
+                or await self.messages.is_recalled(conversation_id, parent_id)
+                or not await self.conversations.is_active_group(conversation_id, chat)
+            ):
+                return ""
+            try:
+                async with asyncio.timeout(2):
+                    remote = await self.delivery.feishu.get_message(chat, parent_id)
+                if (
+                    not remote
+                    or remote.get("chat_id") != chat
+                    or remote.get("deleted")
+                    or remote.get("message_id") != parent_id
+                    or await self.messages.is_recalled(conversation_id, parent_id)
+                ):
+                    return ""
+                data = message_body(remote.get("body") or {})
+                snippet = ""
+                if remote.get("msg_type") == "text":
+                    snippet = data.get("text", "")
+                elif remote.get("msg_type") == "post":
+                    snippet = "".join(t for t, _ in post_parts(data, [], "", {}))
+                if isinstance(snippet, str) and snippet.strip():
+                    return f"【本群引用，非当前发言者自述：{snippet[:500]}】"
+            except Exception as exc:
+                log.info("quote lookup unavailable: %s", type(exc).__name__)
+            return ""
+        if not (parent.get("content") or "").strip():
             return ""
         if parent.get("role") == "assistant":
             who = self.config.character_name
@@ -155,16 +188,35 @@ class ReplyService:
         return f"【引用 {who} 之前的消息：{snippet}】"
 
     async def generate(
-        self, conversation_id: int, items: list[IncomingMessage], current_ids: set[int]
+        self,
+        conversation_id: int,
+        items: list[IncomingMessage],
+        current_ids: set[int],
+        *,
+        visibility: int | None = None,
     ) -> GeneratedReply:
+        if visibility is None:
+            visibility = await self.messages.visibility_revision(conversation_id)
+        await self.messages.check_inputs(conversation_id, visibility, items)
         people: dict[str, str] = {}
         history, state = await self.conversations.load_conversation_context(conversation_id)
-        history = [row for row in history if row["id"] not in current_ids]
+        thread = items[-1].thread_id
+        history = [
+            row
+            for row in history
+            if row["id"] not in current_ids and row.get("thread_id", "") == thread
+        ]
+        feedback = await self.messages.feedback(
+            conversation_id, [r["source_message_id"] for r in history[-15:]]
+        )
+        for row in history:
+            if info := feedback.get(row["source_message_id"]):
+                row["content"] += "\n【当时的表情汇总，仅供理解气氛】" + json.dumps(info)
         query = "\n".join(item.text for item in items)
         quoted_contexts = [
             await self._quoted_context(conversation_id, item.parent_id) for item in items
         ]
-        await self._require_active(conversation_id)
+        await self.messages.check_inputs(conversation_id, visibility, items)
         # Style examples are independent of who is being discussed; recall is not.
         style_task = asyncio.create_task(
             self.style.render_examples_block(
@@ -175,7 +227,9 @@ class ReplyService:
             )
         )
         recall_task = asyncio.create_task(
-            self._recall(conversation_id, items, history, query, people, state, quoted_contexts)
+            self._recall(
+                conversation_id, items, history, query, people, state, quoted_contexts, visibility
+            )
         )
         try:
             (recall, decision), (style_text, example_ids) = await asyncio.gather(
@@ -213,6 +267,9 @@ class ReplyService:
                 style_text,
                 self.config.persona_reinforcement,
                 decision.guidance(),
+                "只写适合朗读的简短正文，不声称已经发送语音。语音由程序另行处理。"
+                if len(items) == 1 and items[0].voice_requested
+                else "",
             )
             if part
         ]
@@ -241,7 +298,7 @@ class ReplyService:
             )
         if example := self.context.long_reply_example(decision):
             messages.append({"role": "system", "content": example})
-        await self._require_active(conversation_id)
+        await self.messages.check_inputs(conversation_id, visibility, items)
         started = time.monotonic()
         content = await self.llm.chat_json(
             messages,
@@ -259,6 +316,13 @@ class ReplyService:
             proactive_answered=decision.proactive_answered,
             reflection_version=decision.reflection_version,
         )
+        # A supplied approved name remains a dependency even if Chat omitted its ID.
+        campaign_refs = tuple(key for key in decision.intentions if key.startswith("CN"))
+        if campaign_refs:
+            reply = replace(
+                reply,
+                used_intentions=tuple(dict.fromkeys((*reply.used_intentions, *campaign_refs))),
+            )
         log.info(
             "reply generated conversation=%d mode=%s chars=%d",
             conversation_id,
@@ -267,17 +331,54 @@ class ReplyService:
         )
         return reply
 
-    async def handle_message_event(self, event: dict) -> None:
+    async def handle_message_event(self, event: dict) -> int | None:
         envelope = event.get("message") if isinstance(event, dict) else None
         if not isinstance(envelope, dict) or not isinstance(envelope.get("chat_id"), str):
             return
-        with self.runtime.parsing(envelope["chat_id"]):
-            message = await self.incoming.parse(event)
-            if message is None:
-                return
-            conversation_id = message.conversation_id
-            if not await self.conversations.is_active_group(conversation_id, message.chat_id):
-                return
+        chat = envelope["chat_id"]
+        durable = "accepted_revision" in event
+        lane = chat, str(envelope.get("thread_id") or "")
+        # FIFO parsing prevents slow media from being overtaken. Release before
+        # debounce/generation so later messages can still join the batch.
+        gate = self.parse_locks.setdefault(lane, asyncio.Lock())
+        with self.runtime.parsing(chat):
+            async with gate:
+                cid = await self.conversations.find_conversation(chat)
+                mid = envelope.get("message_id")
+                accepted = event.get("accepted_revision")
+                if accepted is None:
+                    accepted = await self.messages.visibility_revision(cid) if cid else 0
+                if (
+                    cid
+                    and isinstance(mid, str)
+                    and (
+                        await self.messages.stopped_since(cid, accepted)
+                        or await self.messages.is_recalled(cid, mid)
+                        or await self.messages.already_handled(cid, mid)
+                    )
+                ):
+                    return
+                try:
+                    async with asyncio.timeout(self.config.reply_timeout_sec):
+                        message = await self.incoming.parse(event)
+                except TimeoutError:
+                    log.warning("message parsing timeout")
+                    return 0 if durable else None
+                if message is None:
+                    return
+                conversation_id = message.conversation_id
+                message = replace(message, accepted_revision=accepted)
+                if await self.messages.stopped_since(conversation_id, accepted):
+                    return
+                if not await self.conversations.is_active_group(
+                    conversation_id, message.chat_id
+                ) or await self.messages.is_recalled(conversation_id, message.message_id):
+                    return
+                if message.sender_open_id and message.content_kind in ("text", "post"):
+                    await self.messages.preferences_from_text(message)
+                pending = self.runtime.chat_pending_messages.get(conversation_id, ())
+                if any(m.message_id == message.message_id for m in pending):
+                    return
         if not message.direct:
             if message.fallback:
                 return
@@ -286,17 +387,30 @@ class ReplyService:
             )
             self.runtime.observer_buffer.setdefault(conversation_id, []).append(
                 {
-                    "content": message.text,
+                    "content": message.text
+                    if message.persisted_text is None
+                    else message.persisted_text,
+                    "accepted_revision": accepted,
                     "sender_name": message.sender_name,
                     "open_id": message.sender_open_id,
                     "ts": message.sent_at,
                     "source_message_id": message.message_id,
                     "parent_id": message.parent_id,
+                    "root_id": message.root_id,
+                    "thread_id": message.thread_id,
+                    "file_key": message.file_key,
                     "mentions": message.mentions,
                     "content_kind": message.content_kind,
                     "evidence_text": message.evidence_text,
                 }
             )
+            if message.media_source_id:
+                self.runtime.remember_audio(
+                    conversation_id,
+                    message.message_id,
+                    message.text,
+                    self.config.followup_window_sec,
+                )
             self.runtime.remember_parent(conversation_id, message.message_id, message.parent_id)
             await self.autonomous.on_observed(conversation_id, message.chat_id, message.parent_id)
             if (
@@ -304,7 +418,7 @@ class ReplyService:
                 >= self.config.observer_flush_max_count
             ):
                 await self.observer.flush_observer_buffer(conversation_id)
-            return
+            return conversation_id
         self.runtime.remember_parent(conversation_id, message.message_id, message.parent_id)
         self.runtime.advance_dialogue(conversation_id)
         self.runtime.queued_at.setdefault(conversation_id, time.monotonic())
@@ -314,6 +428,11 @@ class ReplyService:
                 pending = self.runtime.chat_pending_messages[conversation_id]
                 delay = self._debounce(pending)
                 await asyncio.sleep(delay)
+                # Wait for arrivals already parsing this topic at the debounce boundary.
+                # asyncio.Lock is FIFO. Later arrivals cannot extend this wait.
+                if gate.locked():
+                    async with gate:
+                        pass
                 # A follow-up arriving during a short greeting restores the usual batch window.
                 if len(pending) > 1 and delay < self.config.reply_debounce_sec:
                     await asyncio.sleep(self.config.reply_debounce_sec - delay)
@@ -323,8 +442,43 @@ class ReplyService:
                 items = self.runtime.chat_pending_messages.pop(conversation_id, [])
                 if not active:
                     continue
-                await self._reply_batch(conversation_id, items)
+                batches = {}
+                for item in items:
+                    key = (
+                        ("thread", item.thread_id)
+                        if item.thread_id
+                        else ("group", item.root_id or item.parent_id)
+                    )
+                    batches.setdefault(key, []).append(item)
+                for batch in batches.values():
+                    valid = await self._remaining(conversation_id, batch)
+                    if valid and await self.conversations.is_active_group(conversation_id):
+                        await self._reply_batch(conversation_id, valid)
                 self._timing(conversation_id, "total", queued)
+
+        # Every handler checks its own reservation, including a later arrival
+        # whose batch was consumed by the first task holding the chat lock.
+        if durable and not await self.messages.already_handled(conversation_id, message.message_id):
+            return 0
+        return None
+
+    async def _remaining(self, cid, items):
+        valid = []
+        for item in items:
+            if (
+                await self.messages.stopped_since(cid, item.accepted_revision)
+                or await self.messages.is_recalled(cid, item.message_id)
+                or await self.messages.already_handled(cid, item.message_id)
+            ):
+                continue
+            if item.media_source_id and await self.messages.is_recalled(cid, item.media_source_id):
+                # The independent request may survive the attachment. Never use
+                # its old excerpt, even when it was decoded before queuing.
+                item = replace(
+                    item, text=item.persisted_text or "", media_source_id="", fallback="non_text"
+                )
+            valid.append(item)
+        return valid
 
     @staticmethod
     def _timing(cid: int, stage: str, started: float) -> None:
@@ -376,40 +530,68 @@ class ReplyService:
             if not item.fallback
         ]
         try:
-            await self._reply_batch_inner(conversation_id, items)
+            # Retry once only when a source changed and nothing was reserved.
+            # A durable message that still cannot run stays in the inbox.
+            visibility = await self.messages.visibility_revision(conversation_id)
+            await self._reply_batch_inner(conversation_id, items, visibility)
+            if visibility != await self.messages.visibility_revision(
+                conversation_id
+            ) and await self.conversations.is_active_group(conversation_id):
+                visibility = await self.messages.visibility_revision(conversation_id)
+                remaining = await self._remaining(conversation_id, items)
+                if remaining:
+                    await self._reply_batch_inner(conversation_id, remaining, visibility)
         finally:
             # Cleanup is tracked for shutdown but must not hold the conversation lock.
             for mid, task in acks:
                 self.runtime.spawn(self._clear_acknowledgement(conversation_id, mid, task))
 
-    async def _reply_batch_inner(self, conversation_id: int, items: list[IncomingMessage]) -> None:
+    async def _reply_batch_inner(
+        self, conversation_id: int, items: list[IncomingMessage], visibility: int
+    ) -> None:
+        if any(
+            [await self.messages.stopped_since(conversation_id, i.accepted_revision) for i in items]
+        ):
+            return
         current_ids = set()
         last = items[-1]
         with self.runtime.parsing(last.chat_id):
             await self.observer.flush_observer_buffer(conversation_id)
             for item in items:
-                if item.text:
+                stored = item.text if item.persisted_text is None else item.persisted_text
+                if stored:
                     current_ids.add(
                         await self.messages.append_message(
                             conversation_id,
                             "user",
-                            item.text,
+                            stored,
+                            media_source_id=item.media_source_id,
+                            expected_revision=visibility,
                             sender_name=item.sender_name,
                             sender_open_id=item.sender_open_id,
                             source_message_id=item.message_id,
                             parent_id=item.parent_id,
+                            thread_id=item.thread_id,
+                            root_id=item.root_id,
+                            file_key=item.file_key,
                             mentions=item.mentions,
                             ts=item.sent_at or None,
                             content_kind=item.content_kind,
                             evidence_text=item.evidence_text,
                         )
                     )
+        if 0 in current_ids or visibility != await self.messages.visibility_revision(
+            conversation_id
+        ):
+            return
         valid = [item for item in items if not item.fallback]
         generated = False
         if valid:
             try:
                 async with asyncio.timeout(self.config.reply_timeout_sec):
-                    reply = await self.generate(conversation_id, valid, current_ids)
+                    reply = await self.generate(
+                        conversation_id, valid, current_ids, visibility=visibility
+                    )
                     generated = True
             except DeliveryRejected:
                 return
@@ -442,6 +624,12 @@ class ReplyService:
                 last.chat_id,
                 reply.text,
                 reply_to=last.message_id,
+                batch_ids=tuple(i.message_id for i in items),
+                refs=tuple(sorted(current_ids)),
+                transient_media=any(item.media_source_id for item in valid),
+                visibility_revision=visibility,
+                thread_id=last.thread_id,
+                voice_requested=generated and len(items) == 1 and last.voice_requested,
                 mode=reply.mode,
                 meme_user_text=(items[0].evidence_text or "")
                 if generated and len(items) == 1

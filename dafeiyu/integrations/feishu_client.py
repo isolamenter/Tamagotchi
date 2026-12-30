@@ -5,12 +5,15 @@ import base64
 import hashlib
 import json
 import logging
+import re
+import secrets
 
 import httpx
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
 from dafeiyu.config import AppConfig
+from dafeiyu.domain.feishu_content import outgoing_text
 from dafeiyu.domain.image import image_type
 from dafeiyu.repositories.system_repo import SystemRepository
 from dafeiyu.runtime import RuntimeState
@@ -122,6 +125,9 @@ class FeishuClient:
             except Exception:
                 log.error("%s: non-JSON response (status=%s)", label, resp.status_code)
                 return None
+            if resp.is_server_error or resp.status_code == 408:
+                # Gateway failures cannot establish that Feishu rejected a send.
+                return None
             if (
                 isinstance(data, dict)
                 and data.get("code") in self._TOKEN_EXPIRED_CODES
@@ -196,127 +202,218 @@ class FeishuClient:
                 % (data.get("code") if isinstance(data, dict) else "invalid_response")
             )
 
-    async def reply_text(self, message_id: str, text: str) -> str:
+    async def is_in_chat(self, chat_id: str) -> bool:
         data = await self._authed_request(
-            "POST",
-            f"{self.config.feishu_base}/im/v1/messages/{message_id}/reply",
-            label="reply",
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            json={
-                "msg_type": "text",
-                "content": json.dumps({"text": text}, ensure_ascii=False),
-            },
+            "GET",
+            f"{self.config.feishu_base}/im/v1/chats/{chat_id}/members/is_in_chat",
+            label="bot membership",
         )
-        if isinstance(data, dict) and data.get("code") not in (None, 0):
-            log.error("reply rejected (code=%s)", data["code"])
-            raise DeliveryRejected("Feishu reply rejected")
-        if not data or data.get("code") != 0:
-            log.error(
-                "reply failed (code=%s)",
-                data.get("code") if isinstance(data, dict) else "invalid_response",
-            )
-            raise RuntimeError("Feishu reply failed")
-        return receipt_id((data.get("data") or {}).get("message_id"))
+        member = (
+            (data.get("data") or {}).get("is_in_chat") if data and data.get("code") == 0 else None
+        )
+        if not isinstance(member, bool):
+            raise RuntimeError("Feishu bot membership unknown")
+        return member
 
-    async def send_text(self, chat_id: str, text: str) -> str:
+    async def get_message(self, chat_id: str, message_id: str) -> dict | None:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", message_id):
+            return None
+        data = await self._authed_request(
+            "GET",
+            f"{self.config.feishu_base}/im/v1/messages/{message_id}",
+            label="quoted message",
+        )
+        if not data or data.get("code") != 0:
+            return None
+        items = (data.get("data") or {}).get("items") or []
+        target = [m for m in items if isinstance(m, dict) and m.get("message_id") == message_id]
+        if len(target) != 1 or target[0].get("chat_id") != chat_id or target[0].get("deleted"):
+            return None
+        return target[0]
+
+    async def _send(
+        self,
+        chat_id: str,
+        kind: str,
+        content: dict,
+        *,
+        uuid: str,
+        reply_to: str = "",
+        reply_in_thread: bool = False,
+    ) -> str:
+        body = {"msg_type": kind, "content": json.dumps(content, ensure_ascii=False)}
+        endpoint = f"{self.config.feishu_base}/im/v1/messages"
+        if uuid:
+            body["uuid"] = uuid
+        if reply_to:
+            endpoint += f"/{reply_to}/reply"
+            if reply_in_thread:
+                body["reply_in_thread"] = True
+        else:
+            body["receive_id"] = chat_id
         data = await self._authed_request(
             "POST",
-            f"{self.config.feishu_base}/im/v1/messages",
-            label="send",
-            params={"receive_id_type": "chat_id"},
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            json={
-                "receive_id": chat_id,
-                "msg_type": "text",
-                "content": json.dumps({"text": text}, ensure_ascii=False),
-            },
+            endpoint,
+            label="send message",
+            params=None if reply_to else {"receive_id_type": "chat_id"},
+            json=body,
         )
         if isinstance(data, dict) and data.get("code") not in (None, 0):
             log.error("message rejected (code=%s)", data["code"])
             raise DeliveryRejected("Feishu message rejected")
         if not data or data.get("code") != 0:
-            log.error(
-                "send failed (code=%s)",
-                data.get("code") if isinstance(data, dict) else "invalid_response",
-            )
-            raise RuntimeError("Feishu send failed")
+            raise RuntimeError("Feishu send result unknown")
         return receipt_id((data.get("data") or {}).get("message_id"))
+
+    async def reply_text(
+        self, message_id: str, text: str, *, uuid: str = "", reply_in_thread: bool = False
+    ) -> str:
+        return await self._send(
+            "",
+            *outgoing_text(text),
+            uuid=uuid,
+            reply_to=message_id,
+            reply_in_thread=reply_in_thread,
+        )
+
+    async def send_text(self, chat_id: str, text: str, *, uuid: str = "") -> str:
+        return await self._send(chat_id, *outgoing_text(text), uuid=uuid)
+
+    async def send_card(self, chat_id: str, card: dict, *, uuid: str = "") -> str:
+        return await self._send(chat_id, "interactive", card, uuid=uuid)
+
+    async def send_image(
+        self, chat_id: str, image_key: str, *, uuid: str = "", thread_parent: str = ""
+    ) -> str:
+        return await self._send(
+            chat_id,
+            "image",
+            {"image_key": image_key},
+            uuid=uuid,
+            reply_to=thread_parent,
+            reply_in_thread=bool(thread_parent),
+        )
+
+    async def send_sticker(
+        self,
+        chat_id: str,
+        file_key: str,
+        *,
+        uuid: str,
+        thread_parent: str = "",
+        reply_to: str = "",
+    ) -> str:
+        return await self._send(
+            chat_id,
+            "sticker",
+            {"file_key": file_key},
+            uuid=uuid,
+            reply_to=thread_parent or reply_to,
+            reply_in_thread=bool(thread_parent),
+        )
+
+    async def reply_audio(
+        self, message_id: str, file_key: str, *, uuid: str, reply_in_thread: bool = False
+    ) -> str:
+        return await self._send(
+            "",
+            "audio",
+            {"file_key": file_key},
+            uuid=uuid,
+            reply_to=message_id,
+            reply_in_thread=reply_in_thread,
+        )
 
     # token 失效/缺 scope 的业务码：命中则清缓存换新 token 重试一次。
     # 99991672 = 应用缺 scope（发版后旧 token 无新权限，换新即好）。
     _TOKEN_REFRESH_CODES = frozenset({99991661, 99991663, 99991668, 99991672})
 
-    async def download_image(self, message_id: str, image_key: str) -> bytes | None:
-        """把图片消息的二进制下到内存（不落盘）。
-
-        拿不到 / 超限 / 非图片流都安静返回 None，调用方按「读图失败」继续走文本链路。
-        """
-        if not message_id or not image_key:
+    async def _download(
+        self, path: str, key: str, limit: int, *, resource_type: str = ""
+    ) -> bytes | None:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
             return None
         for attempt in range(2):
             token = await self.get_tenant_access_token()
-            resp = await self.http.get(
-                f"{self.config.feishu_base}/im/v1/messages/{message_id}/resources/{image_key}",
+            async with self.http.stream(
+                "GET",
+                f"{self.config.feishu_base}/im/v1/{path}/{key}",
                 headers={"Authorization": f"Bearer {token}"},
-                params={"type": "image"},
-            )
-            if resp.status_code in (401, 403):
-                await self.system_repo.delete_sys_cache("tenant_access_token")
-                if attempt == 0:
-                    continue
-            if resp.status_code != 200:
-                if (
-                    resp.headers.get("content-type", "").startswith("application/json")
-                    and attempt == 0
+                params={"type": resource_type} if resource_type else None,
+            ) as resp:
+                failure = resp.status_code != 200 or resp.headers.get(
+                    "content-type", ""
+                ).startswith("application/json")
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    if len(buf) + len(chunk) > (65536 if failure else limit):
+                        return None
+                    buf.extend(chunk)
+                if not failure:
+                    return bytes(buf) if buf else None
+                try:
+                    code = json.loads(buf).get("code")
+                except (ValueError, AttributeError):
+                    code = None
+                if attempt == 0 and (
+                    resp.status_code in (401, 403) or code in self._TOKEN_REFRESH_CODES
                 ):
-                    try:
-                        body_code = resp.json().get("code")
-                    except Exception:
-                        body_code = None
-                    if body_code in self._TOKEN_REFRESH_CODES:
-                        await self.system_repo.delete_sys_cache("tenant_access_token")
-                        continue
-                log.warning(
-                    "download image failed: status=%s body=%r",
-                    resp.status_code,
-                    resp.text[:200],
-                )
+                    await self.system_repo.delete_sys_cache("tenant_access_token")
+                    continue
+                log.warning("resource unavailable: status=%s", resp.status_code)
                 return None
-            data = resp.content
-            if not data or len(data) > 20 * 1024 * 1024:
-                log.warning(
-                    "download image rejected: empty or oversize (%d bytes)",
-                    len(data or b""),
-                )
-                return None
-            return data
         return None
+
+    async def download_image(self, message_id: str, image_key: str) -> bytes | None:
+        return await self._download(
+            f"messages/{message_id}/resources", image_key, 20 * 1024 * 1024, resource_type="image"
+        )
+
+    async def download_file(self, message_id: str, file_key: str, limit: int) -> bytes | None:
+        return await self._download(
+            f"messages/{message_id}/resources", file_key, limit, resource_type="file"
+        )
 
     async def download_uploaded_image(self, image_key: str) -> bytes | None:
-        """读取本应用以 message 类型上传的图片；被删除或非本应用上传时返回 None。"""
-        for attempt in range(2):
-            token = await self.get_tenant_access_token()
-            resp = await self.http.get(
-                f"{self.config.feishu_base}/im/v1/images/{image_key}",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            if resp.status_code == 200 and not resp.headers.get("content-type", "").startswith(
-                "application/json"
-            ):
-                data = resp.content
-                return data if data and len(data) <= 20 * 1024 * 1024 else None
-            try:
-                code = resp.json().get("code")
-            except Exception:
-                code = None
-            if attempt == 0 and (
-                resp.status_code in (401, 403) or code in self._TOKEN_REFRESH_CODES
-            ):
-                await self.system_repo.delete_sys_cache("tenant_access_token")
-                continue
-            log.warning("download uploaded image failed: status=%s code=%s", resp.status_code, code)
-            return None
-        return None
+        return await self._download("images", image_key, 20 * 1024 * 1024)
+
+    async def download_uploaded_audio(self, file_key: str) -> bytes | None:
+        data = await self._download("files", file_key, 8 * 1024 * 1024)
+        return data if data and data.startswith(b"OggS") and b"OpusHead" in data[:128] else None
+
+    async def recognize_audio(self, pcm: bytes) -> str:
+        if not 0 < len(pcm) < 60 * 32000 or len(pcm) % 2:
+            raise ValueError("Expected mono 16 kHz PCM under a minute")
+        data = await self._authed_request(
+            "POST",
+            f"{self.config.feishu_base}/speech_to_text/v1/speech/file_recognize",
+            label="audio recognition",
+            json={
+                "speech": {"speech": base64.b64encode(pcm).decode("ascii")},
+                "config": {
+                    "file_id": secrets.token_hex(8),
+                    "format": "pcm",
+                    "engine_type": "16k_auto",
+                },
+            },
+        )
+        if not data or data.get("code") != 0:
+            return ""
+        return ((data.get("data") or {}).get("recognition_text") or "").strip()
+
+    async def upload_audio(self, opus: bytes, duration_ms: int) -> str:
+        if duration_ms <= 0 or not opus.startswith(b"OggS") or b"OpusHead" not in opus[:128]:
+            raise ValueError("Expected Ogg Opus with a known duration")
+        data = await self._authed_request(
+            "POST",
+            f"{self.config.feishu_base}/im/v1/files",
+            label="upload audio",
+            data={"file_type": "opus", "file_name": "voice.opus", "duration": str(duration_ms)},
+            files={"file": ("voice.opus", opus, "audio/ogg")},
+        )
+        if not data or data.get("code") != 0:
+            return ""
+        return (data.get("data") or {}).get("file_key") or ""
 
     async def upload_image(self, image_bytes: bytes) -> str | None:
         mime = image_type(image_bytes)
@@ -335,52 +432,6 @@ class FeishuClient:
             )
             return None
         return (data.get("data") or {}).get("image_key")
-
-    async def send_image(self, chat_id: str, image_key: str) -> str:
-        """发送独立图片消息（msg_type=image），内存直传不落盘。"""
-        data = await self._authed_request(
-            "POST",
-            f"{self.config.feishu_base}/im/v1/messages",
-            label="send image",
-            params={"receive_id_type": "chat_id"},
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            json={
-                "receive_id": chat_id,
-                "msg_type": "image",
-                "content": json.dumps({"image_key": image_key}, ensure_ascii=False),
-            },
-        )
-        if not data or data.get("code") != 0:
-            log.error(
-                "send image failed (code=%s)",
-                data.get("code") if isinstance(data, dict) else "invalid_response",
-            )
-            raise RuntimeError("Feishu send image failed")
-        return receipt_id((data.get("data") or {}).get("message_id"))
-
-    async def send_card(self, chat_id: str, card: dict) -> str:
-        data = await self._authed_request(
-            "POST",
-            f"{self.config.feishu_base}/im/v1/messages",
-            label="send card",
-            params={"receive_id_type": "chat_id"},
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            json={
-                "receive_id": chat_id,
-                "msg_type": "interactive",
-                "content": json.dumps(card, ensure_ascii=False),
-            },
-        )
-        if isinstance(data, dict) and data.get("code") not in (None, 0):
-            log.error("message rejected (code=%s)", data["code"])
-            raise DeliveryRejected("Feishu message rejected")
-        if not data or data.get("code") != 0:
-            log.error(
-                "send card failed (code=%s)",
-                data.get("code") if isinstance(data, dict) else "invalid_response",
-            )
-            raise RuntimeError("Feishu send card failed")
-        return receipt_id((data.get("data") or {}).get("message_id"))
 
     async def update_card_message(self, message_id: str, card: dict) -> None:
         data = await self._authed_request(

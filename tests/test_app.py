@@ -222,6 +222,8 @@ class AppTests(unittest.TestCase):
             "header": {
                 "token": "verify-fixture",
                 "event_id": "event-fixture",
+                "app_id": self.c.config.feishu_app_id,
+                "tenant_key": "tenant-fixture",
                 "event_type": "im.message.receive_v1",
             },
             "event": event("@_bot 你好"),

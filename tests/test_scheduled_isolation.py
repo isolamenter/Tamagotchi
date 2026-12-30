@@ -397,7 +397,7 @@ class ScheduledIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.c.llm.responses.append(DREAM)
         started = asyncio.Event()
 
-        async def send(*args):
+        async def send(*args, **kwargs):
             started.set()
             await asyncio.Event().wait()
 

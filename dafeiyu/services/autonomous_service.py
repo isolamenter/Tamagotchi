@@ -129,23 +129,45 @@ class AutonomousService:
         temperature: float | None = None,
         subject_ids: set[str] | None = None,
         include_visual_spec: bool = False,
+        isolated: bool = False,
         targets: list[dict] | None = None,
         reflection: str = "",
         intentions: tuple[str, ...] = (),
+        visibility_revision: int | None = None,
     ) -> tuple[GeneratedReply, frozenset[str]]:
-        history, _ = await self.conversations.load_conversation_context(conversation_id)
+        if visibility_revision is None:
+            visibility_revision = await self.messages.visibility_revision(conversation_id)
+        await self.messages.check_inputs(conversation_id, visibility_revision, public=True)
         people: dict[str, str] = {}
-        recall, (examples, ids) = await asyncio.gather(
-            self.memory.build_recall_block(
-                conversation_id, query=query, subject_ids=subject_ids, people=people
-            ),
-            self.style.render_examples_block(
+        if isolated:
+            history, recall = [], ""
+            examples, ids = await self.style.render_examples_block(
                 query,
                 scope="proactive",
                 history=history,
                 exclude_ids=self.runtime.recent_style_ids(conversation_id),
-            ),
-        )
+            )
+        else:
+            history, _ = await self.conversations.load_conversation_context(conversation_id)
+            if targets:
+                thread = targets[-1].get("thread_id", "")
+                history = [r for r in history if r.get("thread_id", "") == thread]
+            await self.messages.check_inputs(conversation_id, visibility_revision, public=True)
+            recall, (examples, ids) = await asyncio.gather(
+                self.memory.build_recall_block(
+                    conversation_id,
+                    query=query,
+                    subject_ids=subject_ids,
+                    people=people,
+                    expected_revision=visibility_revision,
+                ),
+                self.style.render_examples_block(
+                    query,
+                    scope="proactive",
+                    history=history,
+                    exclude_ids=self.runtime.recent_style_ids(conversation_id),
+                ),
+            )
         static_parts = [self.config.system_prompt]
         if include_visual_spec:
             static_parts.append(self.config.persona_visual_prompt)
@@ -192,6 +214,7 @@ class AutonomousService:
                 for r in targets
             )
         messages.append({"role": "user", "content": request})
+        await self.messages.check_inputs(conversation_id, visibility_revision, public=True)
         reply = GeneratedReply.parse(
             await self.llm.chat_json(
                 messages,
@@ -206,6 +229,12 @@ class AutonomousService:
             ),
             intentions,
         )
+        campaign_refs = tuple(key for key in intentions if key.startswith("CN"))
+        if campaign_refs:
+            reply = replace(
+                reply,
+                used_intentions=tuple(dict.fromkeys((*reply.used_intentions, *campaign_refs))),
+            )
         return reply, frozenset(ids)
 
     async def send_reply(
@@ -218,6 +247,11 @@ class AutonomousService:
         extra_state: dict,
         example_ids: frozenset[str] = frozenset(),
         image_key: str = "",
+        audio: dict | None = None,
+        visibility_revision: int | None = None,
+        target: dict | None = None,
+        refs: list[int | str] | None = None,
+        transient_media: bool = False,
     ) -> tuple[str, dict]:
         await self.delivery.send(
             conversation_id,
@@ -227,6 +261,12 @@ class AutonomousService:
             mode=reply.mode,
             example_ids=example_ids,
             image_key=image_key,
+            audio=audio,
+            refs=tuple(refs or ()),
+            transient_media=transient_media,
+            visibility_revision=visibility_revision,
+            thread_id=(target or {}).get("thread_id", ""),
+            reply_to=target["source_message_id"] if target and target.get("thread_id") else "",
             used_intentions=reply.used_intentions,
             reflection_version=reply.reflection_version,
             as_card=source in {"dream", "diary"} and self.config.card_enabled,
@@ -246,7 +286,11 @@ class AutonomousService:
         return reply.text, state
 
     def _fresh(self, ts: float, now: float) -> bool:
-        return 0 <= now - ts <= float(self.config.settings["autonomous"].get("fresh_activity_sec", 180))
+        return (
+            0
+            <= now - ts
+            <= float(self.config.settings["autonomous"].get("fresh_activity_sec", 180))
+        )
 
     async def fresh_activity(self, conversation_id: int, state: dict, until_id: int, now: float):
         rows = await self.messages.recent_messages(conversation_id, limit=15)
@@ -328,10 +372,12 @@ class AutonomousService:
         links = self.runtime.parents.get(cid, {})
         by_mid = {r["source_message_id"]: r for r in rows if r.get("source_message_id")}
         people = {}
+        threads = {}
+        feedback = await self.messages.feedback(cid, list(by_mid))
         for i, row in enumerate(reversed(rows), 1):
             row["label"] = f"M{i}"
         for r in rows:
-            parent_id = links.get(r.get("source_message_id"))
+            parent_id = r.get("parent_id") or links.get(r.get("source_message_id"))
             quote = ""
             if parent_id:
                 parent = by_mid.get(parent_id) or await self.messages.find_by_source_message_id(
@@ -363,10 +409,14 @@ class AutonomousService:
                 )
             else:
                 body = self.config.character_name + ": " + quote + r["content"][:600]
+            if thread := r.get("thread_id"):
+                body = f"【话题{threads.setdefault(thread, len(threads) + 1)}】" + body
+            if info := feedback.get(r.get("source_message_id")):
+                body += "【当时的表情汇总】" + json.dumps(info)
             r["line"] = f"[{r['label']}] {body}"
 
     async def _decide_participation(
-        self, cid, rows, state, now, fresh_ids, *, fast=False
+        self, cid, rows, state, now, fresh_ids, *, fast=False, visibility=None
     ) -> Participation:
         await self._annotate(cid, rows)
         lines = [("[新消息] " if r["id"] in fresh_ids else "[较早消息] ") + r["line"] for r in rows]
@@ -397,7 +447,9 @@ class AutonomousService:
         if invite:
             schema = invitation_schema(schema)
             prompt += INVITATION_INSTRUCTION
-        if not await self.conversations.is_active_group(cid):
+        if visibility is not None:
+            await self.messages.check_inputs(cid, visibility, public=True)
+        elif not await self.conversations.is_active_group(cid):
             raise ValueError("inactive conversation")
         raw = await self.llm.chat_json(
             [
@@ -436,6 +488,7 @@ class AutonomousService:
         cid = conversation_id
         revision = self.runtime.dialogue_revision.get(cid, 0)
         observed = self.runtime.observer_revision.get(cid, 0)
+        visibility = await self.messages.visibility_revision(cid)
         await self.observer.flush_observer_buffer(cid)
         status = await self.conversations.evaluation_status(cid)
         now = time.time()
@@ -453,6 +506,11 @@ class AutonomousService:
             return None
         if fast and not any(r.get("is_observer") for r in fresh):
             return None
+        if fast:
+            for row in fresh:
+                transient = self.runtime.audio_turns.pop((cid, row.get("source_message_id")), None)
+                if transient:
+                    row.update(content=transient, transient_media=True)
         if not fast:
             await self.conversations.record_evaluation(cid, None, now)
         stats = self.runtime.stats(cid)
@@ -463,7 +521,7 @@ class AutonomousService:
             async with asyncio.timeout(self.config.reply_timeout_sec):
                 fresh_ids = {r["id"] for r in fresh}
                 choice = await self._decide_participation(
-                    cid, rows, state, now, fresh_ids, fast=fast
+                    cid, rows, state, now, fresh_ids, fast=fast, visibility=visibility
                 )
             if self.runtime.stale(cid, revision):
                 return None
@@ -518,7 +576,9 @@ class AutonomousService:
             )
         return None
 
-    async def _review_changes(self, cid: int, evaluation: Evaluation, text: str) -> str:
+    async def _review_changes(
+        self, cid: int, evaluation: Evaluation, text: str, visibility: int
+    ) -> str:
         await self.observer.flush_observer_buffer(cid)
         rows = await self.messages.recent_messages(cid, limit=15)
         latest = evaluation.rows[-1]["id"]
@@ -534,6 +594,7 @@ class AutonomousService:
             "草稿": text,
             "新增": additions,
         }
+        await self.messages.check_inputs(cid, visibility, public=True)
         raw = await self.llm.chat_json(
             [
                 {"role": "system", "content": self.config.proactive_review_prompt},
@@ -551,8 +612,11 @@ class AutonomousService:
         return json.loads(raw)["action"]
 
     async def _prepare_interjection(
-        self, cid: int, trigger: str, *, choice: Participation | None = None
+        self, cid: int, trigger: str, *, choice: Participation | None = None, visibility=None
     ) -> tuple[GeneratedReply, frozenset[str]]:
+        if visibility is None:
+            visibility = await self.messages.visibility_revision(cid)
+        await self.messages.check_inputs(cid, visibility, public=True)
         if choice and choice.action == "invite":
             # An independent group invitation must not relabel unrelated speech
             # as a request or pull anyone's profile into the invitation.
@@ -602,17 +666,24 @@ class AutonomousService:
                 targets=choice.targets if choice else None,
                 reflection=choice.reflection if choice else "",
                 intentions=choice.intentions if choice else (),
+                visibility_revision=visibility,
             )
         if choice and choice.reflection:
             reply = replace(reply, reflection_version=choice.reflection_version)
         return reply, ids
 
-    async def _send_interjection(self, cid, chat_id, topic, reply, ids):
+    async def _send_interjection(
+        self, cid, chat_id, topic, reply, ids, targets=(), visibility=None
+    ):
         return await self.send_reply(
             cid,
             chat_id,
             reply,
             source="proactive",
+            target=targets[-1] if targets else None,
+            refs=[r["id"] for r in targets],
+            transient_media=any(r.get("transient_media") for r in targets),
+            visibility_revision=visibility,
             example_ids=ids,
             extra_state={"last_proactive_topic": topic, "last_proactive_answered": False},
         )
@@ -624,8 +695,13 @@ class AutonomousService:
             if not await self.conversations.is_active_group(conversation_id, chat_id):
                 raise ValueError("inactive conversation")
             await self.observer.flush_observer_buffer(conversation_id)
-            reply, ids = await self._prepare_interjection(conversation_id, trigger)
-            return await self._send_interjection(conversation_id, chat_id, topic, reply, ids)
+            visibility = await self.messages.visibility_revision(conversation_id)
+            reply, ids = await self._prepare_interjection(
+                conversation_id, trigger, visibility=visibility
+            )
+            return await self._send_interjection(
+                conversation_id, chat_id, topic, reply, ids, visibility=visibility
+            )
 
     def _gap_blocked(self, cid: int, state: dict, fast: bool) -> bool:
         now = time.time()
@@ -665,6 +741,7 @@ class AutonomousService:
             return False
         async with gate:
             for attempt in range(2):
+                visibility = await self.messages.visibility_revision(cid)
                 state = await self.conversations.load_conversation_state(cid)
                 if (
                     lock.locked()
@@ -685,7 +762,9 @@ class AutonomousService:
                 choice = evaluation.choice
                 if choice.action == "invite" and not self.reflection.config.daily_life_enabled:
                     return False
-                reply, ids = await self._prepare_interjection(cid, choice.reason, choice=choice)
+                reply, ids = await self._prepare_interjection(
+                    cid, choice.reason, choice=choice, visibility=visibility
+                )
                 if self.runtime.stale(cid, revision):
                     metrics.info("interjection dropped conversation=%d reason=direct", cid)
                     return False
@@ -703,7 +782,9 @@ class AutonomousService:
                         return False
                     try:
                         async with asyncio.timeout(self.config.reply_timeout_sec):
-                            action = await self._review_changes(cid, evaluation, reply.text)
+                            action = await self._review_changes(
+                                cid, evaluation, reply.text, visibility
+                            )
                     except Exception as exc:
                         log.warning(
                             "interjection review failed conversation=%d error=%s",
@@ -731,7 +812,7 @@ class AutonomousService:
                     ):
                         return False
                     _, sent_state = await self._send_interjection(
-                        cid, chat_id, choice.topic, reply, ids
+                        cid, chat_id, choice.topic, reply, ids, choice.targets, visibility
                     )
                     stats = self.runtime.stats(cid)
                     stats.sent += 1

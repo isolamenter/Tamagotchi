@@ -197,6 +197,9 @@ class FakeFeishu:
         self.reactions = []
         self.uploaded_images = {}
 
+    async def is_in_chat(self, chat_id):
+        return True
+
     async def chat_member_names(self, chat_id):
         self.member_calls.append(chat_id)
         if self.fail == "members":
@@ -226,15 +229,15 @@ class FakeFeishu:
         self.record("identity")
         return "bot-id"
 
-    async def send_text(self, chat_id, text):
+    async def send_text(self, chat_id, text, **kwargs):
         self.record("text", chat_id, text)
         return f"text-message-{len(self.calls)}"
 
-    async def reply_text(self, message_id, text):
+    async def reply_text(self, message_id, text, **kwargs):
         self.record("reply", message_id, text)
         return f"reply-message-{len(self.calls)}"
 
-    async def send_image(self, chat_id, image_key):
+    async def send_image(self, chat_id, image_key, **kwargs):
         self.record("image", chat_id, image_key)
         return "image-message"
 
@@ -246,7 +249,7 @@ class FakeFeishu:
         self.record("download", message_id, key)
         return b"\x89PNG\r\n\x1a\nfixture"
 
-    async def send_card(self, chat_id, card):
+    async def send_card(self, chat_id, card, **kwargs):
         self.record("card", chat_id, card)
         return "card-message"
 
@@ -278,7 +281,7 @@ def event(
     message_type="text",
 ):
     return {
-        "sender": {"sender_id": {"open_id": sender}},
+        "sender": {"sender_type": "user", "sender_id": {"open_id": sender}},
         "message": {
             "message_id": message_id,
             "chat_id": "chat-fixture",

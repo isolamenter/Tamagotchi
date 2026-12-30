@@ -6,10 +6,18 @@ import time
 from dafeiyu.domain.reflection import active, encode
 from dafeiyu.repositories.conversation_repo import active_group
 from dafeiyu.repositories.sqlite import Database
+from dafeiyu.repositories.visibility import (
+    CONTEXT,
+    MEMORY_VISIBLE,
+    ORIGINAL,
+    can_follow,
+    publication_blocked,
+    revision,
+)
 
-HUMAN = """role='user' AND source IN ('direct','observer') AND sender_open_id!=''
+HUMAN = f"""{ORIGINAL} AND role='user' AND source IN ('direct','observer') AND sender_open_id!=''
  AND content_kind IN ('text','post') AND length(trim(evidence_text))>0"""
-ELIGIBLE = f"(({HUMAN}) OR (role='assistant' AND source IN ('direct','proactive')))"
+ELIGIBLE = f"(({HUMAN}) OR ({CONTEXT} AND role='assistant' AND source IN ('direct','proactive')))"
 
 
 def read(conn, key):
@@ -42,6 +50,8 @@ class ReflectionRepository:
         key = f"reflection_job:{cid}"
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if not active_group(conn, cid) or publication_blocked(conn, cid):
+                return None
             state = read(conn, f"reflection:{cid}")
             job = read(conn, key)
             if not job:
@@ -76,7 +86,11 @@ class ReflectionRepository:
                 job.update(day=day, calls=0)
             if job["calls"] >= opts["max_calls_per_day"] or now < job.get("retry", 0):
                 return None
-            job.update(calls=job["calls"] + 1, retry=now + opts["retry_sec"])
+            job.update(
+                calls=job["calls"] + 1,
+                retry=now + opts["retry_sec"],
+                visibility=revision(conn, cid),
+            )
             write(conn, key, job)
             return job
 
@@ -87,7 +101,10 @@ class ReflectionRepository:
             current = read(conn, key)
             state = read(conn, f"reflection:{cid}")
             if (
-                not current
+                not active_group(conn, cid)
+                or publication_blocked(conn, cid)
+                or job.get("visibility", 0) != revision(conn, cid)
+                or not current
                 or any(current[k] != job[k] for k in ("cycle", "step", "calls", "day", "until"))
                 or state.get("version", 0) != job["version"]
             ):
@@ -109,18 +126,23 @@ class ReflectionRepository:
         # A new id for the same proposal must not erase a concurrent opt-out.
         blocked = {
             (i["subject"], i["kind"], i["summary"])
-            for i in state.get("items", []) if i["id"] in marks
+            for i in state.get("items", [])
+            if i["id"] in marks
         }
         items = [
-            i for i in active(job["draft"], now)
+            i
+            for i in active(job["draft"], now)
             if i["id"] not in marks and (i["subject"], i["kind"], i["summary"]) not in blocked
         ]
         write(
             conn,
             f"reflection:{cid}",
             dict(
-                cycle=job["cycle"], finished=finished_day, until=job["until"],
-                version=job["version"] + 1, items=items,
+                cycle=job["cycle"],
+                finished=finished_day,
+                until=job["until"],
+                version=job["version"] + 1,
+                items=items,
             ),
         )
         conn.execute(
@@ -175,8 +197,8 @@ class ReflectionRepository:
             return [
                 dict(r)
                 for r in conn.execute(
-                    """SELECT subject_ids,what FROM memories
-                WHERE conversation_id=? AND origin='daily' AND kind='reality' AND profile_key!=''
+                    f"""SELECT subject_ids,what FROM memories
+                WHERE conversation_id=? AND {MEMORY_VISIBLE} AND origin='daily' AND kind='reality' AND profile_key!=''
                 AND source_until_id<=? AND confidence='confirmed' AND superseded_by IS NULL AND (expires_at IS NULL OR expires_at>?)
                 ORDER BY id DESC LIMIT 80""",
                     (cid, until, now),
@@ -204,6 +226,7 @@ class ReflectionRepository:
                     if (
                         not item
                         or item["kind"] != "intention"
+                        or not can_follow(conn, cid, item["subject"])
                         or rid in marks
                         or not item["start"] <= now < item["expires"]
                     ):
@@ -262,7 +285,9 @@ class ReflectionRepository:
             items = [
                 i
                 for i in active(state.get("items", []), now)
-                if i["id"] not in marks and (not i["subject"] or i["subject"] in speakers)
+                if i["id"] not in marks
+                and (not i["subject"] or i["subject"] in speakers)
+                and (i["kind"] != "intention" or can_follow(conn, cid, i["subject"]))
             ]
             if not items:
                 return [], {}, state.get("version", 0)

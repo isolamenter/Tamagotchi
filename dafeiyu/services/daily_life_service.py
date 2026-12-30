@@ -1,6 +1,7 @@
 """Coordinate the linked daily cycle and the two existing independent jobs."""
 
 import asyncio
+import json
 import time
 
 from dafeiyu.domain import daily_life
@@ -8,6 +9,7 @@ from dafeiyu.domain.conversation import prompt_person, spoken_name
 from dafeiyu.domain.creations import creation_view
 from dafeiyu.domain.reflection import encode
 from dafeiyu.repositories.daily_life_repo import DailyLifeRepository
+from dafeiyu.repositories.identity_repo import same_scope
 from dafeiyu.runtime import metrics
 from dafeiyu.services.daily_diagnostics import DailyAttempt
 
@@ -101,8 +103,13 @@ class DailyLifeService:
         )
         if not rows:
             raise ValueError("missing life snapshot")
+        segment = same_scope(rows)
+        more = more or len(segment) < len(rows)
+        rows = segment
         actors = {r["sender_open_id"] for r in rows if r["sender_open_id"]}
         actors.update(m["open_id"] for r in rows for m in r["mentions"] if m.get("open_id"))
+        if rows[0]["allow_public"]:
+            actors.difference_update(job.get("private_authors", ()))
         aliases = await self.daily.identities.aliases(cid, actors)
         profiles = await self.daily.memory.memory_repo.subject_cards(
             cid, actors, 80, profiles_only=True, now=job["frozen"]
@@ -119,7 +126,9 @@ class DailyLifeService:
             history,
             marks,
         )
-        if not self.reflection.enabled or not await self.conversations.is_active_group(cid):
+        if not self.reflection.enabled or not await self.daily.identities.can_review(
+            cid, job.get("visibility", 0)
+        ):
             return False
         attempt.stage = "sol"
         raw = await asyncio.wait_for(
@@ -206,9 +215,26 @@ class DailyLifeService:
             side -= size
             return True
 
+        if job.get("interactions"):
+            payload["interactions"] = []
+            remaining = []
+            for entry in job["interactions"]:
+                item = {k: v for k, v in entry.items() if not k.startswith("_")}
+                if not add("interactions", item):
+                    remaining.append(entry)
+                elif "_key" in entry:
+                    job.setdefault("interaction_receipts", []).append(
+                        (entry["_key"], entry["_version"], entry.get("_expires"))
+                    )
+            job["interactions"] = remaining
+        omit = set(job.get("private_authors", ())) if rows[0]["allow_public"] else set()
         for item in creation_view(job["creations"], "\n".join(r["text"] for r in rows), now):
             add("creations", item)
         for item in job["draft"]:
+            if omit and (
+                item["subject"] in omit or any(e["sender"] in omit for e in item["evidence"])
+            ):
+                continue
             if item["subject"] and item["subject"] not in actors and item["kind"] != "intention":
                 continue
             add(
@@ -228,6 +254,8 @@ class DailyLifeService:
         pending = [dict(c, id=-i) for i, c in enumerate(job["cards"], 1) if c["profile_key"]]
         replaced = {t for c in pending for t in c["supersedes"]}
         for p in [*reversed(pending), *profiles]:
+            if omit.intersection(p["reporter_ids"]):
+                continue
             if p["id"] in replaced or not set(p["subject_ids"]) <= actors:
                 continue
             if add(
@@ -245,6 +273,10 @@ class DailyLifeService:
                 shown.append(p)
         for a in [*job["aliases"], *aliases]:
             uid = a.get("subject_id") or a["subject_open_id"]
+            if omit:
+                refs = a["evidence"] if "subject_id" in a else json.loads(a["evidence"])
+                if any(e.get("reporter_id") in omit for e in refs):
+                    continue
             if uid in actors:
                 add(
                     "known_aliases",
@@ -295,7 +327,10 @@ class DailyLifeService:
                 fact=bool(row["fact"] and off >= fact_offset and not dream),
                 legacy=bool(row["legacy"]),
                 reflect=bool(row["reflect"]),
-                diary_eligible=bool(row["reflect"] and start < row["ts"] <= now),
+                public_allowed=bool(row["allow_public"]),
+                diary_eligible=bool(
+                    row["allow_public"] and row["reflect"] and start < row["ts"] <= now
+                ),
                 text=text,
             )
             if events and len(encode(view)) + 1 > left:

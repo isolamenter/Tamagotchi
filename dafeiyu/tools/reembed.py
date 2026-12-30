@@ -16,6 +16,7 @@ from dafeiyu.config import load_config
 from dafeiyu.domain.memory import MemoryDomain
 from dafeiyu.integrations.llm_client import LLMClient
 from dafeiyu.repositories.sqlite import Database
+from dafeiyu.repositories.visibility import MEMORY_VISIBLE
 
 
 class Embedder(Protocol):
@@ -36,7 +37,7 @@ def load_cards(conn: sqlite3.Connection) -> list[dict]:
             "hooks": r["hooks"],
         }
         for r in conn.execute(
-            "SELECT * FROM memories WHERE superseded_by IS NULL "
+            f"SELECT * FROM memories WHERE {MEMORY_VISIBLE} AND superseded_by IS NULL "
             "AND (expires_at IS NULL OR expires_at > unixepoch()) ORDER BY id"
         )
     ]

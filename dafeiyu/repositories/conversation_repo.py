@@ -8,18 +8,20 @@ from collections.abc import Callable
 
 from dafeiyu.domain.state import StateDomain
 from dafeiyu.repositories.sqlite import Database
+from dafeiyu.repositories.visibility import CONTEXT, stop_group, value
 from dafeiyu.runtime import RuntimeState
 
 log = logging.getLogger("dafeiyu")
 
 # Schema 3 already stored chat_type:<cid> for groups and private conversations.
 # Rows created without type information need an explicit group event first.
-CHAT_TYPES = """SELECT c.id, c.chat_id, t.val AS chat_type
+CHAT_TYPES = """SELECT c.id, c.chat_id, CASE WHEN t.val='group' AND EXISTS(
+    SELECT 1 FROM sys_cache WHERE key IN ('absent:' || c.chat_id,'verify:' || c.chat_id)) THEN 'absent' ELSE t.val END AS chat_type
     FROM conversations c LEFT JOIN sys_cache t ON t.key='chat_type:' || c.id"""
 
 
 def _group_chat_id(conn, cid: int) -> str | None:
-    row = conn.execute(CHAT_TYPES + " WHERE c.id=? AND t.val='group'", (cid,)).fetchone()
+    row = conn.execute(CHAT_TYPES + " WHERE c.id=? AND chat_type='group'", (cid,)).fetchone()
     return row["chat_id"] if row else None
 
 
@@ -59,6 +61,8 @@ class ConversationRepository:
 
         def read():
             with self.db.connect() as conn:
+                if value(conn, f"absent:{chat_id}") or value(conn, f"verify:{chat_id}"):
+                    return None, False
                 row = conn.execute(CHAT_TYPES + " WHERE c.chat_id=?", (chat_id,)).fetchone()
                 if row is None:
                     return None, True
@@ -90,13 +94,26 @@ class ConversationRepository:
     async def set_group_enabled(self, cid: int, enabled: bool) -> bool:
         def write():
             with self.db.connect() as conn:
-                return bool(
+                conn.execute("BEGIN IMMEDIATE")
+                if (
+                    enabled
+                    and conn.execute(
+                        "SELECT 1 FROM conversations WHERE id=? AND EXISTS (SELECT 1 FROM sys_cache WHERE key='absent:' || chat_id)",
+                        (cid,),
+                    ).fetchone()
+                ):
+                    return False
+                changed = bool(
                     conn.execute(
                         """UPDATE sys_cache SET val=? WHERE key=? AND val IN ('group','disabled')
                     AND EXISTS (SELECT 1 FROM conversations WHERE id=?)""",
                         ("group" if enabled else "disabled", f"chat_type:{cid}", cid),
                     ).rowcount
                 )
+
+                if changed and not enabled:
+                    stop_group(conn, cid)
+                return changed
 
         known = await asyncio.to_thread(write)
         if known and not enabled:
@@ -121,12 +138,15 @@ class ConversationRepository:
             if row is None:
                 raise ValueError("conversation not found")
             messages = conn.execute(
-                """
+                f"""
                 SELECT m.* FROM messages m
-                WHERE m.conversation_id=? AND m.id>? ORDER BY m.id
+                WHERE m.conversation_id=? AND m.id>? AND {CONTEXT} ORDER BY m.id
             """,
                 (conversation_id, row["summary_until_id"]),
             ).fetchall()
+            from dafeiyu.repositories.feishu_records import with_links
+
+            messages = [with_links(conn, m) for m in messages]
         history = [
             {
                 **dict(m),
@@ -175,7 +195,8 @@ class ConversationRepository:
     def _get_gm_conversations(self) -> list[dict]:
         with self.db.connect() as conn:
             rows = conn.execute("""
-                SELECT c.*, t.val AS chat_type, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id) AS message_count,
+                SELECT c.*, CASE WHEN t.val='group' AND EXISTS(
+    SELECT 1 FROM sys_cache WHERE key IN ('absent:' || c.chat_id,'verify:' || c.chat_id)) THEN 'absent' ELSE t.val END AS chat_type, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id) AS message_count,
                 (SELECT COUNT(*) FROM memories m WHERE m.conversation_id=c.id) AS memory_count,
                 (SELECT MAX(ts) FROM messages m WHERE m.conversation_id=c.id) AS last_message_ts
                 FROM conversations c LEFT JOIN sys_cache t ON t.key='chat_type:' || c.id
@@ -217,7 +238,7 @@ class ConversationRepository:
                 for row in conn.execute(CHAT_TYPES + " ORDER BY c.id"):
                     if row["chat_type"] == "group":
                         targets.append({"id": row["id"], "chat_id": row["chat_id"]})
-                    elif row["chat_type"] not in ("disabled", "p2p"):
+                    elif row["chat_type"] not in ("disabled", "p2p", "absent"):
                         log.warning("skipping unknown chat type conversation=%d", row["id"])
                 return targets
 

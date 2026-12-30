@@ -2,7 +2,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import httpx
 
@@ -129,11 +129,15 @@ class RuntimeFixTests(unittest.IsolatedAsyncioTestCase):
         delivery._image_keys["eat_rice"] = "old"
         self.c.feishu.upload_image = AsyncMock(return_value="new")
         self.c.feishu.send_image = AsyncMock(side_effect=[TimeoutError(), "sent"])
-        self.assertFalse(await delivery._send_meme("a", "eat_rice", lambda: False))
+        self.assertFalse(
+            await delivery._send_meme(self.cid, "a", "eat_rice", lambda: False, linked_id=1)
+        )
         self.c.feishu.upload_image.assert_not_awaited()
-        self.c.feishu.send_image.assert_awaited_once_with("a", "old")
-        self.assertTrue(await delivery._send_meme("a", "eat_rice", lambda: False))
-        self.c.feishu.send_image.assert_awaited_with("a", "new")
+        self.c.feishu.send_image.assert_awaited_once_with("a", "old", uuid=ANY, thread_parent="")
+        self.assertTrue(
+            await delivery._send_meme(self.cid, "a", "eat_rice", lambda: False, linked_id=1)
+        )
+        self.c.feishu.send_image.assert_awaited_with("a", "new", uuid=ANY, thread_parent="")
 
     def test_history_preserves_people_prefix_and_preassigned_labels(self):
         history = [dict(role="user", content=x, sender_open_id=x) for x in "ABC"]

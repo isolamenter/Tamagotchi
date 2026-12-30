@@ -5,9 +5,17 @@ import re
 from datetime import date, timedelta
 
 from dafeiyu.domain.publication import publishable, restricted, restriction_target, withdraws
+from dafeiyu.repositories.campaign_repo import adopted_works
 from dafeiyu.repositories.conversation_repo import active_group
 from dafeiyu.repositories.creation_repo import load_creations, mark_published, public_creations
 from dafeiyu.repositories.reflection_repo import HUMAN, read, write
+from dafeiyu.repositories.visibility import (
+    CONTEXT,
+    PUBLIC,
+    attribution_names,
+    publication_blocked,
+    revision,
+)
 
 
 class Restrictions:
@@ -116,7 +124,7 @@ def _dream_item(conn, cid, row):
     )
 
 
-def save_materials(conn, cid, day, version, until, materials, now):
+def save_materials(conn, cid, day, version, until, materials, now, *, frozen=None):
     """Caller owns the transaction for all three products of a daily review."""
     key = f"public_materials:{cid}"
     old = read(conn, key)
@@ -126,6 +134,13 @@ def save_materials(conn, cid, day, version, until, materials, now):
         conn, cid, set(materials.get("notice_ids", ())) | set(old.get("pauses", {}).values())
     )
     works = load_creations(conn, cid, now)
+    # A named or quoted restriction before the freeze applies equally to an
+    # approved card work. Never treat a later approval as part of this cycle.
+    works.extend(
+        work
+        for work in adopted_works(conn, cid, writing=True)
+        if work["ts"] <= (now if frozen is None else frozen)
+    )
     excluded = {}
     filtered = {}
     for kind in ("diary", "dream"):
@@ -139,7 +154,9 @@ def save_materials(conn, cid, day, version, until, materials, now):
         excluded[kind] = {
             work["id"]: work["revision"]
             for work in works
-            if _excluded(old, kind).get(work["id"]) == work["revision"] or work["id"] in limits.refs
+            if _excluded(old, kind).get(work["id"]) == work["revision"]
+            or work["id"] in limits.refs
+            or limits.affects(_work_item(work))
         }
         if kind == "diary":
             recent = [
@@ -170,6 +187,7 @@ def save_materials(conn, cid, day, version, until, materials, now):
             "version": version,
             "until": until,
             "created": now,
+            "frozen": now if frozen is None else frozen,
             **filtered,
             "excluded": excluded,
             "excluded_dreams": excluded_dreams,
@@ -217,7 +235,7 @@ def _sources_safe(conn, cid, kind, item, limits):
         f"""SELECT id,sender_open_id,sender_name,
             substr(CASE WHEN role='user' THEN evidence_text ELSE content END,1,12001) AS text
             FROM messages WHERE conversation_id=? AND id IN ({",".join("?" for _ in refs)})
-            AND (({HUMAN}) OR (role='assistant' AND source IN ('direct','proactive')))""",
+            AND {CONTEXT} AND {PUBLIC} AND (({HUMAN}) OR (role='assistant' AND source IN ('direct','proactive')))""",
         (cid, *refs),
     ).fetchall()
     return (
@@ -235,6 +253,7 @@ def _sources_safe(conn, cid, kind, item, limits):
 class PublicationRepository:
     def __init__(self, db, state):
         self.db, self.state = db, state
+        self.scope = [state.config.feishu_app_id, state.config.feishu_tenant_key]
 
     def _context(self, conn, cid, kind, day, now, snapshot):
         yesterday = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
@@ -247,6 +266,7 @@ class PublicationRepository:
         updates = _updates(conn, cid, until, since)
         guard = {
             "schema": 1,
+            "visibility": revision(conn, cid),
             "cid": cid,
             "date": day,
             "kind": kind,
@@ -266,7 +286,11 @@ class PublicationRepository:
         notices = _human_sources(conn, cid, snapshot.get("pauses", {}).values())
         limits = Restrictions(conn, cid, kind, [*notices, *updates], now)
 
+        protected = attribution_names(conn, cid)
+
         def offer(detail, refs, creation="", human_refs=()):
+            if any(name in str(detail) for name in protected):
+                return
             index = kind[0].upper() + str(len(payload["materials"]) + 1)
             item = dict(refs=refs, creation=creation, human_refs=human_refs, **detail)
             if publishable(str(detail), kind) and _sources_safe(conn, cid, kind, item, limits):
@@ -274,6 +298,16 @@ class PublicationRepository:
                 guard["offered"][index] = item
                 return True
 
+        works = (
+            [
+                item
+                for item in public_creations(conn, cid, now, scope=self.scope)
+                if not item["id"].startswith("CN")
+                or item["ts"] <= snapshot.get("frozen", snapshot["created"])
+            ]
+            if current
+            else []
+        )
         if current:
             for candidate in snapshot[kind + "_candidates"]:
                 detail = {k: v for k, v in candidate.items() if k not in {"refs", "human_refs"}}
@@ -281,7 +315,6 @@ class PublicationRepository:
                 offer(detail, candidate["refs"], human_refs=candidate.get("human_refs", ()))
             used = {row["creation"] for row in snapshot["recent"]}
             excluded = _excluded(snapshot, kind)
-            works = public_creations(conn, cid, now)
             offered_works = 0
             for item in works:
                 if item["id"] in excluded or (kind == "diary" and item["id"] in used):
@@ -293,10 +326,20 @@ class PublicationRepository:
                     if offered_works == 3:
                         break
         if kind == "diary":
+            live = {work["id"] for work in works}
             payload["recent"] = [
                 row["theme"]
                 for row in snapshot["recent"]
                 if not limits.affects_history(conn, cid, row)
+                and (not row["creation"] or row["creation"] in live)
+                and not any(name in row["theme"] for name in protected)
+                and all(
+                    conn.execute(
+                        f"SELECT 1 FROM messages WHERE conversation_id=? AND id=? AND {CONTEXT} AND {PUBLIC}",
+                        (cid, ref),
+                    ).fetchone()
+                    for ref in row.get("refs", ())
+                )
             ]
         else:
             for row in reversed(updates):
@@ -306,8 +349,11 @@ class PublicationRepository:
                 if motifs and offer(dict(kind="night", motifs=motifs), [row["id"]]):
                     break
             published = conn.execute(
-                """SELECT id,source,ts,content FROM messages WHERE conversation_id=?
+                f"""SELECT id,source,ts,content FROM messages WHERE conversation_id=? AND {CONTEXT}
                     AND role='assistant' AND source IN ('dream','diary') AND source_message_id!=''
+                    AND NOT EXISTS(SELECT 1 FROM sys_cache
+                        WHERE key='publication_status:' || conversation_id || ':' || source_message_id
+                        AND val!='sent')
                     ORDER BY id DESC LIMIT 12""",
                 (cid,),
             )
@@ -318,6 +364,7 @@ class PublicationRepository:
                 elif (
                     len(payload["recent"]) < 2
                     and publishable(row["content"], kind)
+                    and not any(name in row["content"] for name in protected)
                     and row["id"] not in snapshot.get("excluded_dreams", ())
                     and not limits.affects_history(conn, cid, _dream_item(conn, cid, row))
                 ):
@@ -328,7 +375,7 @@ class PublicationRepository:
     def begin(self, cid, kind, day, now):
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if not active_group(conn, cid):
+            if not active_group(conn, cid) or publication_blocked(conn, cid):
                 return None
             key = f"public_materials:{cid}"
             snapshot = read(conn, key)
@@ -351,9 +398,13 @@ class PublicationRepository:
                 write(conn, key, snapshot)
             return payload, guard
 
-    @staticmethod
-    def _valid(conn, cid, guard, now):
-        if guard["cid"] != cid or not active_group(conn, cid):
+    def _valid(self, conn, cid, guard, now):
+        if (
+            guard["cid"] != cid
+            or not active_group(conn, cid)
+            or publication_blocked(conn, cid)
+            or revision(conn, cid) != guard.get("visibility", 0)
+        ):
             return False
         snapshot = read(conn, f"public_materials:{cid}")
         if (guard["cycle"], guard["version"]) != (snapshot.get("date"), snapshot.get("version")):
@@ -375,7 +426,7 @@ class PublicationRepository:
         if any(not _sources_safe(conn, cid, guard["kind"], item, limits) for item in offered):
             return False
         if any(item["creation"] for item in offered):
-            valid = {item["id"] for item in public_creations(conn, cid, now)}
+            valid = {item["id"] for item in public_creations(conn, cid, now, scope=self.scope)}
             if any(item["creation"] and item["creation"] not in valid for item in offered):
                 return False
         return True
@@ -406,7 +457,10 @@ class PublicationRepository:
             key = f"public_materials:{cid}"
             snapshot = read(conn, key)
             if (
-                snapshot.get("date") != guard["date"]
+                not active_group(conn, cid)
+                or publication_blocked(conn, cid)
+                or revision(conn, cid) != guard.get("visibility", 0)
+                or snapshot.get("date") != guard["date"]
                 or snapshot["status"] != "pending"
                 or snapshot["calls"] != guard["attempt"]
             ):
@@ -454,5 +508,7 @@ class PublicationRepository:
                 (cid, guard["kind"], job["text"]),
             ).fetchone()
             if row:
-                write(conn, f"published_refs:{cid}:{row['id']}", [*refs, *ids])
+                key = f"published_refs:{cid}:{row['id']}"
+                sources = list(dict.fromkeys([*read(conn, key), *refs, *ids]))
+                write(conn, key, sources)
                 mark_published(conn, cid, ids, row["id"], now)

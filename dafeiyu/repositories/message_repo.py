@@ -5,15 +5,13 @@ import json
 import time
 import uuid
 
-from dafeiyu.repositories.sqlite import Database
+from dafeiyu.repositories.feishu_records import FeishuRecords, inbox_key, record_links, with_links
+from dafeiyu.repositories.visibility import CONTEXT, put, recalled, revision, value
 
 CARD_LINK_WINDOW_SEC = 60
 
 
-class MessageRepository:
-    def __init__(self, db: Database):
-        self.db = db
-
+class MessageRepository(FeishuRecords):
     def _append_message(
         self,
         conversation_id: int,
@@ -30,8 +28,32 @@ class MessageRepository:
         content_kind: str = "text",
         evidence_text: str | None = None,
         parent_id: str = "",
+        root_id: str = "",
+        thread_id: str = "",
+        file_key: str = "",
+        refs: tuple[int | str, ...] = (),
+        transient_media: bool = False,
+        media_source_id: str = "",
+        expected_revision: int | None = None,
     ) -> int:
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if source_message_id and role == "user":
+                chat = conn.execute(
+                    "SELECT chat_id FROM conversations WHERE id=?", (conversation_id,)
+                ).fetchone()[0]
+                if (
+                    recalled(conn, chat, source_message_id)
+                    or recalled(conn, chat, media_source_id)
+                    or (
+                        expected_revision is not None
+                        and expected_revision != revision(conn, conversation_id)
+                    )
+                ):
+                    return 0
+                existing = value(conn, f"link:{conversation_id}:{source_message_id}")
+                if existing:
+                    return json.loads(existing)["id"]
             cur = conn.execute(
                 "INSERT INTO messages "
                 "(conversation_id, role, content, ts, sender_name, sender_open_id, is_observer, source, reply_mode, source_message_id, mentions_json, content_kind, evidence_text) "
@@ -52,7 +74,34 @@ class MessageRepository:
                     content if evidence_text is None and content_kind == "text" else evidence_text,
                 ),
             )
+            if source_message_id and role == "assistant":
+                chat = conn.execute(
+                    "SELECT chat_id FROM conversations WHERE id=?", (conversation_id,)
+                ).fetchone()[0]
+                if recalled(conn, chat, source_message_id) or recalled(conn, chat, parent_id):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO sys_cache(key,val) VALUES(?,'1')",
+                        (f"hidden:{cur.lastrowid}",),
+                    )
+            if refs:
+                put(
+                    conn,
+                    f"published_refs:{conversation_id}:{cur.lastrowid}",
+                    list(dict.fromkeys(refs)),
+                )
+            if transient_media:
+                put(conn, f"transient:{cur.lastrowid}", 1)
             self._link_parent(conn, conversation_id, cur.lastrowid, parent_id)
+            record_links(
+                conn,
+                conversation_id,
+                cur.lastrowid,
+                source_message_id,
+                parent_id,
+                root_id,
+                thread_id,
+                file_key,
+            )
             return int(cur.lastrowid)
 
     async def append_message(
@@ -71,6 +120,13 @@ class MessageRepository:
         content_kind: str = "text",
         evidence_text: str | None = None,
         parent_id: str = "",
+        root_id: str = "",
+        thread_id: str = "",
+        file_key: str = "",
+        refs: tuple[int | str, ...] = (),
+        transient_media: bool = False,
+        media_source_id: str = "",
+        expected_revision: int | None = None,
     ) -> int:
         return await asyncio.to_thread(
             self._append_message,
@@ -88,6 +144,13 @@ class MessageRepository:
             content_kind,
             evidence_text,
             parent_id,
+            root_id,
+            thread_id,
+            file_key,
+            refs,
+            transient_media,
+            media_source_id,
+            expected_revision,
         )
 
     @staticmethod
@@ -114,7 +177,24 @@ class MessageRepository:
 
     def _append_observer_batch(self, conversation_id: int, items: list[dict]) -> None:
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            chat = conn.execute(
+                "SELECT chat_id FROM conversations WHERE id=?", (conversation_id,)
+            ).fetchone()[0]
             for item in items:
+                platform_id = item.get("source_message_id", "")
+                if item.get("accepted_revision", 0) < int(
+                    value(conn, f"stopped:{conversation_id}", 0)
+                ):
+                    continue
+                if platform_id:
+                    conn.execute(
+                        "DELETE FROM sys_cache WHERE key=?", (inbox_key(chat, platform_id),)
+                    )
+                    if recalled(conn, chat, platform_id) or value(
+                        conn, f"link:{conversation_id}:{platform_id}"
+                    ):
+                        continue
                 cur = conn.execute(
                     """INSERT INTO messages
                     (conversation_id, role, content, ts, sender_name, sender_open_id, is_observer,
@@ -133,6 +213,16 @@ class MessageRepository:
                     ),
                 )
                 self._link_parent(conn, conversation_id, cur.lastrowid, item.get("parent_id"))
+                record_links(
+                    conn,
+                    conversation_id,
+                    cur.lastrowid,
+                    platform_id,
+                    item.get("parent_id", ""),
+                    item.get("root_id", ""),
+                    item.get("thread_id", ""),
+                    item.get("file_key", ""),
+                )
 
     async def append_observer_batch(self, conversation_id: int, items: list[dict]) -> None:
         await asyncio.to_thread(self._append_observer_batch, conversation_id, items)
@@ -142,9 +232,10 @@ class MessageRepository:
     ) -> list[dict]:
         with self.db.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM messages WHERE conversation_id = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
+                f"SELECT * FROM messages WHERE conversation_id = ? AND {CONTEXT} AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
                 (conversation_id, before_id, before_id, limit),
             ).fetchall()
+            rows = [with_links(conn, r) for r in rows]
         items = [
             {
                 **dict(row),
@@ -176,12 +267,12 @@ class MessageRepository:
             return None
         with self.db.connect() as conn:
             row = conn.execute(
-                "SELECT id, role, content, sender_name, sender_open_id, ts, source "
-                "FROM messages WHERE conversation_id = ? AND source_message_id = ? "
+                "SELECT * "
+                f"FROM messages WHERE conversation_id = ? AND source_message_id = ? AND {CONTEXT} "
                 "ORDER BY id DESC LIMIT 1",
                 (conversation_id, source_message_id),
             ).fetchone()
-        return dict(row) if row else None
+            return with_links(conn, row) if row else None
 
     async def find_by_source_message_id(
         self, conversation_id: int, source_message_id: str
@@ -204,7 +295,7 @@ class MessageRepository:
         with self.db.connect() as conn:
             rows = conn.execute(
                 f"SELECT id, content, ts, source FROM messages "
-                f"WHERE conversation_id = ? AND role = 'assistant' "
+                f"WHERE conversation_id = ? AND {CONTEXT} AND role = 'assistant' "
                 f"AND source IN ({placeholders}) AND ts > ? "
                 f"ORDER BY id DESC LIMIT ?",
                 (conversation_id, *sources, since_ts, limit),
@@ -233,7 +324,7 @@ class MessageRepository:
         with self.db.connect() as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS c FROM messages "
-                "WHERE conversation_id = ? "
+                f"WHERE conversation_id = ? AND {CONTEXT} "
                 "AND id > (SELECT summary_until_id FROM conversations WHERE id = ?)",
                 (conversation_id, conversation_id),
             ).fetchone()

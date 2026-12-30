@@ -58,8 +58,7 @@ class ReflectionService:
                     return False
                 started = time.monotonic()
                 prompt, payload, events, done = await asyncio.to_thread(self._prepare, cid, job)
-                if not await self.observer.conversation_repo.is_active_group(cid):
-                    return False
+                await self.observer.message_repo.check_inputs(cid, job["visibility"], public=True)
                 raw = await asyncio.wait_for(
                     self.llm.chat_json(
                         [
@@ -217,20 +216,38 @@ class ReflectionService:
         return prompt, encode(payload), events, not more
 
     async def candidates(self, cid, speakers, query="", *, invite=False):
-        if not self.enabled or not self.config.reflection["use_in_chat"] or not speakers:
+        private = self.enabled and self.config.reflection["use_in_chat"]
+        cards = self.config.feishu_campaigns_enabled and bool(query)
+        if not speakers or not (private or cards):
             return None
         try:
             now = time.time()
-            items, updates, version = await asyncio.to_thread(self.repo.context, cid, speakers, now)
-            if self.config.daily_life_enabled:
+            if private:
+                items, updates, version = await asyncio.to_thread(
+                    self.repo.context, cid, speakers, now
+                )
+            else:
+                # Approved public names are independent of the private model.
+                # No private suggestions, source excerpts or prompts cross this boundary.
+                state = await asyncio.to_thread(self.repo.current, cid)
+                items, updates, version = [], {}, state.get("version", 0)
+            if self.config.daily_life_enabled or cards:
                 extras, changes = await asyncio.to_thread(
-                    group_context, self.repo.db, cid, items, version, query, now, invite
+                    group_context,
+                    self.repo.db,
+                    cid,
+                    items,
+                    version,
+                    query,
+                    now,
+                    invite,
+                    self.config,
                 )
                 if changes is None:
                     items = [i for i in items if i["subject"]]
-                else:
-                    items = extras + items
+                elif self.config.daily_life_enabled:
                     updates[""] = changes
+                items = extras + items
             # Personal suggestions are never passed between speakers in a mixed batch.
             selected = []
             for item in sorted(items, key=lambda i: (i["kind"] != "boundary", not i["subject"])):
@@ -256,14 +273,30 @@ class ReflectionService:
         return state.get("version", 0) == version
 
     async def record(self, cid, ids, reason, *, version=None):
-        if reason == "uncertain" and not (self.enabled and self.config.reflection["use_in_chat"]):
-            raise ValueError("reflection use disabled")
+        if reason == "uncertain":
+            if any(k.startswith("CN") for k in ids) and not self.config.feishu_campaigns_enabled:
+                raise ValueError("campaign use disabled")
+            if any(not k.startswith("CN") for k in ids) and not (
+                self.enabled and self.config.reflection["use_in_chat"]
+            ):
+                raise ValueError("reflection use disabled")
         creations = [rid for rid in ids if rid.startswith(("C", "I"))]
         if creations:
-            if reason == "uncertain" and not self.config.daily_life_enabled:
+            if (
+                reason == "uncertain"
+                and not self.config.daily_life_enabled
+                and any(not k.startswith("CN") for k in creations)
+            ):
                 raise ValueError("creation use disabled")
             await asyncio.to_thread(
-                record_creations, self.repo.db, cid, creations, reason, time.time(), version
+                record_creations,
+                self.repo.db,
+                cid,
+                creations,
+                reason,
+                time.time(),
+                version,
+                scope=[self.config.feishu_app_id, self.config.feishu_tenant_key],
             )
             ids = [rid for rid in ids if rid not in creations]
         if ids:
@@ -278,11 +311,15 @@ class ReflectionService:
                     raise
 
     async def resolve(self, cid, hints, subjects):
+        if not hints or not hints.reviewed:
+            return "", ()
         if (
-            not hints
-            or not hints.reviewed
-            or not self.enabled
-            or not self.config.reflection["use_in_chat"]
+            any(i["id"].startswith("CN") for i in hints.used)
+            and not self.config.feishu_campaigns_enabled
+        ):
+            return "", ()
+        if any(not i["id"].startswith("CN") for i in hints.used) and not (
+            self.enabled and self.config.reflection["use_in_chat"]
         ):
             return "", ()
         if hints.used or any(hints.updates.values()):
@@ -294,6 +331,8 @@ class ReflectionService:
                     "reflection review failed conversation=%d error=%s", cid, type(exc).__name__
                 )
                 return "", ()
-        if not self.config.daily_life_enabled and any("creation" in i for i in hints.used):
+        if not self.config.daily_life_enabled and any(
+            "creation" in i and not i["id"].startswith("CN") for i in hints.used
+        ):
             return "", ()
         return hints.guidance(subjects)

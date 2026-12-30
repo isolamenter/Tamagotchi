@@ -121,7 +121,8 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(
                     self.c.llm, "chat_json", AsyncMock(wraps=self.c.llm.chat_json)
                 ) as chat:
-                    await self.c.services.reply.handle_message_event(event("@_bot 你好"))
+                    await self.c.services.reply.handle_message_event(event("@_bot 你好", message_id=f"search-{enabled}"))
+                    await asyncio.gather(*self.c.runtime.background_tasks)
                     self.assertEqual(chat.await_count, 3)
                     generation = next(
                         call for call in chat.call_args_list if not call.kwargs.get("decision")
@@ -522,7 +523,8 @@ class ProcessingFeedbackTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(style_started.wait(), 1)
             return ConversationDecision({"resolved"}, "\n【路由】")
 
-        async def recall(conversation_id, *, query, subject_ids, people):
+        async def recall(conversation_id, *, query, subject_ids, people,expected_revision):
+            self.assertEqual(expected_revision,0)
             recalled.append(subject_ids)
             return ""
 

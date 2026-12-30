@@ -8,8 +8,12 @@ import time
 from dafeiyu.domain.consolidation import DiaryNotReady
 from dafeiyu.domain.reply import GeneratedReply
 from dafeiyu.integrations.feishu_client import DeliveryRejected
+from dafeiyu.repositories.sqlite import run_io
+from dafeiyu.repositories.visibility import attribution_names, publication_blocked, put, revision
+from dafeiyu.services.delivery import NARRATION_TIMEOUT_SEC
 
 log = logging.getLogger("dafeiyu")
+DELIVERY_RESERVE_SEC = 2
 
 
 class ScheduledService:
@@ -46,11 +50,28 @@ class ScheduledService:
             <= self.config.scheduled_grace_sec
         )
 
+    def _time_for_narration(self, event: dict, date: str) -> bool:
+        # Spend time on optional speech only if the full request timeout fits.
+        # Keep the remaining time for the final permission checks and send.
+        now = time.time()
+        if not self._in_window(event, date, now):
+            return False
+        local = self.state_domain.local_time(now)
+        elapsed = local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec + now % 1
+        end = min(86400, event["hour"] * 3600 + self.config.scheduled_grace_sec)
+        return end - elapsed > NARRATION_TIMEOUT_SEC + DELIVERY_RESERVE_SEC
+
     async def _load(self, cid: int, kind: str, date: str) -> dict:
         raw = await self.system.get_sys_cache(f"scheduled:{cid}:{kind}")
         job = json.loads(raw) if raw else None
         if job is None or job["date"] != date:
-            return {"date": date, "until_id": 0, "last_attempt": 0, "status": "pending"}
+            return {
+                "date": date,
+                "until_id": 0,
+                "last_attempt": 0,
+                "status": "pending",
+                "visibility": await self.autonomous.messages.visibility_revision(cid),
+            }
         return job
 
     async def status(self, cid: int) -> dict:
@@ -65,9 +86,14 @@ class ScheduledService:
         return result
 
     async def _save(self, cid: int, kind: str, job: dict) -> None:
-        await self.system.set_sys_cache(
-            f"scheduled:{cid}:{kind}", json.dumps(job, ensure_ascii=False)
-        )
+        def save():
+            with self.conversations.db.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if job.get("visibility", 0) != revision(conn, cid):
+                    raise DiaryNotReady("素材权限已变化")
+                put(conn, f"scheduled:{cid}:{kind}", job)
+
+        await run_io(save)
 
     def _skip(self, cid: int, kind: str, reason: str) -> tuple[bool, bool]:
         log.info("scheduled skipped conversation=%d kind=%s reason=%s", cid, kind, reason)
@@ -85,12 +111,25 @@ class ScheduledService:
                 ):
                     self._skip(cid, event["kind"], "preparation_admission_changed")
                     return False
-                await self._prepare_content(cid, event, date, job)
+                await self._prepare_content(cid, event, date, job, automatic=automatic)
         else:
-            await self._prepare_content(cid, event, date, job)
+            await self._prepare_content(cid, event, date, job, automatic=automatic)
         return True
 
     async def _check_publication(self, cid, kind, job):
+        def allowed():
+            with self.conversations.db.connect() as conn:
+                if job.get("visibility", 0) != revision(conn, cid) or publication_blocked(
+                    conn, cid
+                ):
+                    return False
+                return not any(
+                    name in (job.get("text") or "") or name in (job.get("image_prompt") or "")
+                    for name in attribution_names(conn, cid)
+                )
+
+        if not await run_io(allowed):
+            raise DiaryNotReady("使用范围已变化，停止发布")
         guard = job.get("publication")
         if guard and (
             not self.config.daily_life_enabled
@@ -101,7 +140,7 @@ class ScheduledService:
             # A revoked story and its image must never be detached and reused.
             if kind == "diary":
                 await asyncio.to_thread(self.publication.repo.revoke_diary, cid, guard)
-            for key in ("text", "image_key", "image_prompt", "publication"):
+            for key in ("text", "image_key", "image_prompt", "publication", "audio"):
                 job.pop(key, None)
             job["status"] = "skipped"
             await self._save(cid, kind, job)
@@ -109,8 +148,13 @@ class ScheduledService:
         if not await self.conversations.is_active_group(cid) or self.runtime.input_pending(cid):
             raise DiaryNotReady("群聊不可用或有新消息待核对")
 
-    async def _prepare_content(self, cid: int, event: dict, date: str, job: dict) -> None:
+    async def _prepare_content(
+        self, cid: int, event: dict, date: str, job: dict, *, automatic=False
+    ) -> None:
         kind = event["kind"]
+        # Never reuse the audio embedded in a previous attempt. narration() owns
+        # the expiring cache and checks the current voice, text and permissions.
+        job.pop("audio", None)
         if job["status"] == "skipped":
             raise DiaryNotReady("今天没有可发送的内容")
         if job.get("writing_calls") and not self.config.daily_life_enabled and not job.get("text"):
@@ -121,6 +165,7 @@ class ScheduledService:
             if diary is None:
                 raise DiaryNotReady("今天的每日整理尚未产生日记，或没有合适内容")
             job.update(text=diary["text"], mode="normal", image_key="", example_ids=[])
+            job["refs"] = [e["message_id"] for e in diary.get("evidence", []) if "message_id" in e]
             if diary.get("publication"):
                 job.update(publication=diary["publication"], until_id=diary["publication"]["until"])
                 await self._check_publication(cid, kind, job)
@@ -144,7 +189,16 @@ class ScheduledService:
                 await self._check_publication(cid, kind, job)
         elif not job.get("text"):
             recent_rows = await self.autonomous.messages.recent_messages(cid, limit=30)
-            human_recent = [r for r in recent_rows if r.get("role") == "user"][-10:]
+            restricted = await self.autonomous.messages.restricted_publication(cid)
+            human_recent = (
+                []
+                if restricted
+                else [
+                    r
+                    for r in recent_rows
+                    if r.get("role") == "user" and r.get("content_kind") in ("text", "post")
+                ][-10:]
+            )
             dream_query = (
                 "\n".join(
                     (r.get("content") or "").strip()
@@ -190,6 +244,8 @@ class ScheduledService:
                     temperature=self.config.dream_temperature,
                     subject_ids=dream_subjects or None,
                     include_visual_spec=True,
+                    isolated=restricted,
+                    visibility_revision=job.get("visibility", 0),
                 ),
                 timeout=self.config.settings["autonomous"]["scheduled_generation_timeout_sec"],
             )
@@ -233,6 +289,26 @@ class ScheduledService:
                         type(exc).__name__,
                     )
             job["image_done"] = True
+        if guard := job.get("publication"):
+            selected = [guard["offered"][key] for key in guard["used"]]
+            refs = {ref for item in selected for ref in item["refs"]}
+            refs.update(
+                item["creation"]
+                for item in selected
+                if (item.get("creation") or "").startswith("CN")
+            )
+            job["refs"] = sorted(refs, key=lambda ref: (isinstance(ref, str), ref))
+        if self.config.card_enabled and self.config.tts_model and self.config.tts_voice:
+            await self._check_publication(cid, kind, job)
+            if not automatic or self._time_for_narration(event, date):
+                try:
+                    # Bound all optional preparation, including eligibility and cache reads.
+                    async with asyncio.timeout(NARRATION_TIMEOUT_SEC):
+                        job["audio"] = await self.autonomous.delivery.narration(
+                            cid, job["text"], visibility_revision=job.get("visibility", 0)
+                        )
+                except TimeoutError:
+                    log.warning("scheduled narration timed out conversation=%d", cid)
         job["status"] = "ready"
         await self._save(cid, kind, job)
 
@@ -270,6 +346,9 @@ class ScheduledService:
                 },
                 example_ids=frozenset(job.get("example_ids", [])),
                 image_key=job.get("image_key", ""),
+                audio=job.get("audio"),
+                visibility_revision=job.get("visibility", 0),
+                refs=job.get("refs", []),
             )
         except DeliveryRejected:
             job["status"] = "ready"

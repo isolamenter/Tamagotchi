@@ -12,6 +12,7 @@ from dafeiyu.domain.consolidation import (
     validate_result,
 )
 from dafeiyu.domain.conversation import spoken_name
+from dafeiyu.repositories.identity_repo import same_scope
 
 log = logging.getLogger("dafeiyu")
 
@@ -75,7 +76,13 @@ class ConsolidationService:
                 cycle_start = today_midnight - (24 - options["hour"]) * 3600
                 rows = await self.identities.pending(cid, state, options["max_messages"])
                 if not rows:
-                    raise ValueError("missing snapshot events")
+                    await self.identities.commit(
+                        cid, state, state["target_id"], 0, [], [], now, diary=None
+                    )
+                    return False
+                rows = same_scope(rows)
+                # Only private-only analysis may see the restricted members' context.
+                omit = set(state["private_authors"]) if rows[0]["allow_public"] else set()
                 # Keep pre-cycle backlog separate so diary_enabled never spans old and current cycles.
                 if rows[0]["ts"] <= cycle_start:
                     prefix = []
@@ -86,7 +93,16 @@ class ConsolidationService:
                     rows = prefix
                 subjects = {r["sender_open_id"] for r in rows if r["sender_open_id"]}
                 subjects.update(m["open_id"] for r in rows for m in json.loads(r["mentions_json"]))
+                subjects -= omit
                 known = await self.identities.aliases(cid, subjects)
+                if omit:
+                    known = [
+                        alias
+                        for alias in known
+                        if not any(
+                            e.get("reporter_id") in omit for e in json.loads(alias["evidence"])
+                        )
+                    ]
                 known = [{k: r[k] for k in ("subject_open_id", "alias", "status")} for r in known]
                 # Bound context independently of backlog or individual message size.
                 known_json = json.dumps(known, ensure_ascii=False)
@@ -112,7 +128,7 @@ class ConsolidationService:
                         )
                     }
                     for p in profiles
-                    if p["profile_key"]
+                    if p["profile_key"] and not omit.intersection(p["reporter_ids"])
                 ]
                 while len(json.dumps(profiles, ensure_ascii=False)) > side_budget:
                     profiles.pop()
@@ -148,6 +164,7 @@ class ConsolidationService:
                             diary_event
                             and row["evidence_text"] is not None
                             and row["source"] != "imported"
+                            and row["allow_public"]
                             and row["ts"] > cycle_start
                         ),
                         content="",
@@ -189,7 +206,8 @@ class ConsolidationService:
                 if has_diary_eligible:
                     existing_draft = await self.identities.diary_draft(cid)
                     if (
-                        existing_draft
+                        not omit
+                        and existing_draft
                         and existing_draft.get("date") == date
                         and existing_draft.get("text")
                     ):
@@ -200,8 +218,13 @@ class ConsolidationService:
                             <= options["max_context_chars"]
                         ):
                             payload = candidate
-                    assistant_rows = await self.identities.recent_assistant_replies(
-                        cid, since_ts=cycle_start, limit=20
+                    # A reply may restate a restricted source without mentioning its author.
+                    assistant_rows = (
+                        []
+                        if omit
+                        else await self.identities.recent_assistant_replies(
+                            cid, since_ts=cycle_start, limit=20
+                        )
                     )
                     if assistant_rows:
                         budget_left = (
@@ -224,7 +247,7 @@ class ConsolidationService:
                 request = json.dumps(payload, ensure_ascii=False)
                 if len(prompt) + len(request) > options["max_context_chars"]:
                     raise ValueError("context budget exceeded")
-                if not await self.memory.memory_repo.group_active(cid):
+                if not await self.identities.can_review(cid, state["visibility"]):
                     return False
                 content = await asyncio.wait_for(
                     self.llm.chat_json(

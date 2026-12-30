@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from collections.abc import Mapping
@@ -17,6 +18,15 @@ class AppConfig:
     feishu_app_secret: str
     feishu_verification_token: str
     feishu_encrypt_key: str
+    feishu_tenant_key: str
+    feishu_asr_enabled: bool
+    feishu_campaigns_enabled: bool
+    house_url: str
+    tts_model: str
+    tts_voice: str
+    tts_price_per_million_chars: float | None
+    asr_price_per_minute: float | None
+    voice_price_currency: str
     gm_token: str
     openai_base_url: str
     openai_api_key: str
@@ -174,11 +184,34 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     memes_dir = ROOT_DIR / "assets" / "memes"
     meme_catalog = MemeCatalog(_load_toml(ROOT_DIR / "config" / "meme_corpus.toml"), memes_dir)
 
+    def flag(key: str) -> bool:
+        value = env.get(key, "").strip().lower()
+        if value not in {"", "true", "false"}:
+            raise ValueError(f"{key} must be true, false or empty")
+        return value == "true"
+
+    def price(key: str) -> float | None:
+        if not (raw := env.get(key, "").strip()):
+            return None
+        number = float(raw)
+        if not math.isfinite(number) or number < 0:
+            raise ValueError(f"{key} must be a finite non-negative number")
+        return number
+
     config = AppConfig(
         feishu_app_id=feishu_app_id,
         feishu_app_secret=feishu_app_secret,
         feishu_verification_token=feishu_verification_token,
         feishu_encrypt_key=feishu_encrypt_key,
+        feishu_tenant_key=env.get("FEISHU_TENANT_KEY", "").strip(),
+        feishu_asr_enabled=flag("FEISHU_ASR_ENABLED"),
+        feishu_campaigns_enabled=flag("FEISHU_CAMPAIGNS_ENABLED"),
+        house_url=env.get("HOUSE_URL", "").strip().rstrip("/"),
+        tts_model=env.get("TTS_MODEL", "").strip(),
+        tts_voice=env.get("TTS_VOICE", "").strip(),
+        tts_price_per_million_chars=price("TTS_PRICE_PER_MILLION_CHARS"),
+        asr_price_per_minute=price("ASR_PRICE_PER_MINUTE"),
+        voice_price_currency=env.get("VOICE_PRICE_CURRENCY", "").strip().upper(),
         gm_token=gm_token,
         openai_base_url=env["OPENAI_BASE_URL"],
         openai_api_key=env["OPENAI_API_KEY"],
@@ -273,9 +306,13 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         compress_max_tokens=int(llm_config.get("compress_max_tokens", 2000)),
         reply_timeout_sec=float(llm_config.get("reply_timeout_sec", 60)),
         web_search_enabled=bool(llm_config.get("web_search_enabled", True)),
-        web_search_context_size=str(llm_config.get("web_search_context_size", "low")).strip().lower(),
+        web_search_context_size=str(llm_config.get("web_search_context_size", "low"))
+        .strip()
+        .lower(),
         reply_reasoning_effort=str(llm_config.get("reply_reasoning_effort", "")).strip().lower(),
-        decision_reasoning_effort=str(llm_config.get("decision_reasoning_effort", "")).strip().lower(),
+        decision_reasoning_effort=str(llm_config.get("decision_reasoning_effort", ""))
+        .strip()
+        .lower(),
         prompt_cache_retention=str(llm_config.get("prompt_cache_retention", "")).strip().lower(),
         followup_window_sec=float(autonomous_config["followup_window_sec"]),
         followup_debounce_sec=float(autonomous_config["followup_debounce_sec"]),
@@ -314,6 +351,25 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     missing = [key for key, value in required.items() if not value.strip()]
     if missing:
         raise ValueError("Missing configuration: " + ", ".join(missing))
+    if not config.voice_price_currency and (
+        config.tts_price_per_million_chars is not None or config.asr_price_per_minute is not None
+    ):
+        raise ValueError("VOICE_PRICE_CURRENCY is required when a voice price is configured")
+    if (config.feishu_campaigns_enabled or config.house_url) and not config.feishu_tenant_key:
+        raise ValueError("FEISHU_TENANT_KEY is required for campaigns and house")
+    if config.house_url:
+        from urllib.parse import urlsplit
+
+        url = urlsplit(config.house_url)
+        if (
+            url.scheme != "https"
+            or not url.hostname
+            or url.username is not None
+            or url.path
+            or url.query
+            or url.fragment
+        ):
+            raise ValueError("HOUSE_URL must be an HTTPS origin")
     if not 0 <= config.buffer_keep < config.compress_threshold:
         raise ValueError("memory.buffer_keep must be below compress_threshold")
     if any(

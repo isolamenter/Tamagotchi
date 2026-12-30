@@ -65,6 +65,8 @@ class RuntimeState:
     interjections: dict[int, InterjectionStats] = field(default_factory=dict)
     queued_at: dict[int, float] = field(default_factory=dict)
 
+    audio_turns: dict[tuple[int, str], str] = field(default_factory=dict)
+
     parents: dict[int, dict[str, str]] = field(default_factory=dict)
     last_bot_ts: dict[int, float] = field(default_factory=dict)
 
@@ -88,6 +90,11 @@ class RuntimeState:
             or self.observer_buffer.get(cid)
             or (flushing and flushing.locked())
         )
+
+    def remember_audio(self, cid: int, mid: str, text: str, ttl: float) -> None:
+        key = (cid, mid)
+        self.audio_turns[key] = text
+        asyncio.get_running_loop().call_later(ttl, self.audio_turns.pop, key, None)
 
     def remember_parent(self, cid: int, mid: str, parent: str) -> None:
         if parent:
