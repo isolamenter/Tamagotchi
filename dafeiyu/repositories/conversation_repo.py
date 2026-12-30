@@ -13,6 +13,11 @@ from dafeiyu.runtime import RuntimeState
 
 log = logging.getLogger("dafeiyu")
 
+
+class AdmissionPending(Exception):
+    """An inbox item must wait for membership or an earlier mention."""
+
+
 # Schema 3 already stored chat_type:<cid> for groups and private conversations.
 # Rows created without type information need an explicit group event first.
 CHAT_TYPES = """SELECT c.id, c.chat_id, CASE WHEN t.val='group' AND EXISTS(
@@ -34,8 +39,15 @@ class ConversationRepository:
     def __init__(self, db: Database, state_domain: StateDomain, runtime: RuntimeState):
         self.db, self.state_domain, self.runtime = db, state_domain, runtime
 
-    def _get_or_create_conversation(self, chat_id: str) -> int:
+    def _get_or_create_conversation(self, chat_id: str, pending_key: str) -> int | None:
         with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if pending_key and not value(conn, pending_key):
+                return None
+            if value(conn, f"absent:{chat_id}"):
+                return None
+            if value(conn, f"verify:{chat_id}"):
+                raise AdmissionPending
             created = conn.execute(
                 "INSERT INTO conversations(chat_id,created_at,last_update_ts) VALUES(?,?,?) ON CONFLICT(chat_id) DO NOTHING",
                 (chat_id, time.time(), time.time()),
@@ -50,21 +62,42 @@ class ConversationRepository:
                 "SELECT id FROM conversations WHERE chat_id=?", (chat_id,)
             ).fetchone()["id"]
 
-    async def get_or_create_conversation(self, chat_id: str) -> int:
+    async def get_or_create_conversation(self, chat_id: str, *, pending_key="") -> int | None:
         """New conversations are created only for verified, directly addressed groups."""
-        cid = await asyncio.to_thread(self._get_or_create_conversation, chat_id)
-        self.runtime.chat_ids[cid] = chat_id
+        cid = await asyncio.to_thread(self._get_or_create_conversation, chat_id, pending_key)
+        if cid is not None:
+            self.runtime.chat_ids[cid] = chat_id
         return cid
 
-    async def confirm_group_event(self, chat_id: str) -> tuple[int | None, bool]:
+    async def confirm_group_event(self, chat_id: str, *, pending_key="") -> tuple[int | None, bool]:
         """A group event can identify existing history, never undo an explicit block."""
 
         def read():
             with self.db.connect() as conn:
-                if value(conn, f"absent:{chat_id}") or value(conn, f"verify:{chat_id}"):
+                conn.execute("BEGIN IMMEDIATE")
+                if value(conn, f"absent:{chat_id}") or (
+                    pending_key and not value(conn, pending_key)
+                ):
                     return None, False
+                if value(conn, f"verify:{chat_id}"):
+                    raise AdmissionPending
                 row = conn.execute(CHAT_TYPES + " WHERE c.chat_id=?", (chat_id,)).fetchone()
                 if row is None:
+                    # A failed identity lookup for an earlier @ must not let a
+                    # later message establish the admission boundary out of order.
+                    if (
+                        pending_key
+                        and conn.execute(
+                            """SELECT 1 FROM sys_cache i JOIN sys_cache current ON current.key=?
+                        WHERE i.key GLOB 'inbox:*' AND i.rowid<current.rowid
+                        AND json_extract(i.val,'$.message.chat_id')=?
+                        AND json_extract(i.val,'$.app_id')=json_extract(current.val,'$.app_id')
+                        AND json_extract(i.val,'$.tenant_key')=json_extract(current.val,'$.tenant_key')
+                        LIMIT 1""",
+                            (pending_key, chat_id),
+                        ).fetchone()
+                    ):
+                        raise AdmissionPending
                     return None, True
                 cid = row["id"]
                 if row["chat_type"] is None:
@@ -98,7 +131,8 @@ class ConversationRepository:
                 if (
                     enabled
                     and conn.execute(
-                        "SELECT 1 FROM conversations WHERE id=? AND EXISTS (SELECT 1 FROM sys_cache WHERE key='absent:' || chat_id)",
+                        """SELECT 1 FROM conversations WHERE id=? AND EXISTS
+                        (SELECT 1 FROM sys_cache WHERE key IN ('absent:' || chat_id,'verify:' || chat_id))""",
                         (cid,),
                     ).fetchone()
                 ):

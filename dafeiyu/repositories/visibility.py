@@ -133,6 +133,7 @@ def _draft_refs(draft):
     refs = set(draft.get("refs", ()))
     refs.update(e["message_id"] for e in draft.get("evidence", ()) if "message_id" in e)
     guard = draft.get("publication") or {}
+    refs.update(guard.get("recent_dream_ids", ()))
     for key in guard.get("used") or ():
         item = guard["offered"][key]
         refs.update(item["refs"])

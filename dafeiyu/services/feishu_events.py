@@ -7,6 +7,7 @@ import re
 import time
 
 from dafeiyu.repositories.campaign_repo import recall_card
+from dafeiyu.repositories.conversation_repo import AdmissionPending
 from dafeiyu.repositories.feishu_records import identifier, inbox_key, reaction, reaction_target
 from dafeiyu.repositories.sqlite import run_io
 from dafeiyu.repositories.visibility import invalidate, put, recalled, revision, stop_group, value
@@ -51,6 +52,10 @@ def _group_event(conn, kind, cid, chat, event, stamp):
         if kind == ADDED:
             conn.execute("DELETE FROM sys_cache WHERE key=?", (f"absent:{chat}",))
         else:
+            conn.execute(
+                "DELETE FROM sys_cache WHERE key IN (?,?)",
+                (f"verify:{chat}", f"verify_since:{chat}"),
+            )
             put(conn, f"absent:{chat}", kind)
             if cid:
                 # A new membership does not reinstate the old group's permissions.
@@ -60,6 +65,12 @@ def _group_event(conn, kind, cid, chat, event, stamp):
                 )
                 stop_group(conn, cid, removed=True)
                 return cid
+            # The very first @ may still be waiting for the bot identity.
+            conn.execute(
+                """DELETE FROM sys_cache WHERE key GLOB 'inbox:*'
+                AND json_extract(val,'$.message.chat_id')=?""",
+                (chat,),
+            )
     if kind in {JOINED, LEFT} and cid:
         changed = False
         for member in event.get("users") if isinstance(event.get("users"), list) else []:
@@ -208,7 +219,17 @@ class FeishuEvents:
                 return
             if cid and value(conn, f"chat_type:{cid}", "group") != "group":
                 return
-            if cid is None and not msg.get("mentions"):
+            if (
+                cid is None
+                and not msg.get("mentions")
+                and not conn.execute(
+                    """SELECT 1 FROM sys_cache WHERE key GLOB 'inbox:*'
+                   AND json_extract(val,'$.message.chat_id')=?
+                   AND json_extract(val,'$.app_id')=? AND json_extract(val,'$.tenant_key')=?
+                   AND json_array_length(val,'$.message.mentions')>0 LIMIT 1""",
+                    (chat, header["app_id"], tenant),
+                ).fetchone()
+            ):
                 return
             key = inbox_key(chat, mid)
             if value(conn, key) or value(conn, "received:" + identifier(chat, mid)):
@@ -226,12 +247,11 @@ class FeishuEvents:
             if value(conn, f"verify:{chat}") is not None:
                 sent = _stamp(msg.get("create_time"))
                 check_started = int(value(conn, f"verify_since:{chat}", 0))
-                if not check_started or not check_started <= sent <= int(time.time() * 1000):
-                    return
-                conn.execute(
-                    "DELETE FROM sys_cache WHERE key IN (?,?)",
-                    (f"verify:{chat}", f"verify_since:{chat}"),
-                )
+                if check_started and check_started <= sent <= int(time.time() * 1000):
+                    conn.execute(
+                        "DELETE FROM sys_cache WHERE key IN (?,?)",
+                        (f"verify:{chat}", f"verify_since:{chat}"),
+                    )
             if cid and msg.get("message_type") in ("sticker", "audio", "media", "file"):
                 owner = f"owner:{mid}"
                 put(conn, owner, cid if int(value(conn, owner, cid)) == cid else 0)
@@ -256,6 +276,7 @@ class FeishuEvents:
                 },
                 "message": {k: msg[k] for k in fields if k in msg},
                 "accepted_revision": revision(conn, cid) if cid else 0,
+                "awaiting_admission": cid is None,
                 "app_id": header["app_id"],
                 "tenant_key": tenant,
             }
@@ -332,6 +353,9 @@ class FeishuEvents:
                 await self.reply.system.delete_sys_cache(key)
             else:
                 await self.reply.observer.flush_observer_buffer(buffered)
+        except AdmissionPending:
+            # Leave the original row in place for the next membership sweep.
+            return
         except Exception as exc:
             log.warning("Feishu processing deferred error=%s", type(exc).__name__)
             await run_io(lambda: self._defer(key))
@@ -370,13 +394,25 @@ class FeishuEvents:
             if startup:
                 conn.execute("""INSERT OR REPLACE INTO sys_cache(key,val)
                    SELECT 'verify:' || chat_id, '0' FROM conversations c JOIN sys_cache t
-                   ON t.key='chat_type:' || c.id WHERE t.val='group'""")
+                   ON t.key='chat_type:' || c.id WHERE t.val IN ('group','disabled')
+                   AND NOT EXISTS (SELECT 1 FROM sys_cache WHERE key='absent:' || c.chat_id)""")
+                conn.execute(
+                    """INSERT OR REPLACE INTO sys_cache(key,val)
+                   SELECT DISTINCT 'verify:' || json_extract(val,'$.message.chat_id'), '0'
+                   FROM sys_cache WHERE key GLOB 'inbox:*' AND json_extract(val,'$.app_id')=?
+                   AND (?='' OR json_extract(val,'$.tenant_key')=?)""",
+                    (
+                        self.config.feishu_app_id,
+                        self.config.feishu_tenant_key,
+                        self.config.feishu_tenant_key,
+                    ),
+                )
             rows = [
                 dict(row)
                 for row in conn.execute(
-                    """SELECT id,chat_id,v.val AS marker FROM conversations c
-                   JOIN sys_cache v ON v.key='verify:' || c.chat_id
-                   WHERE CAST(v.val AS REAL)<=? LIMIT 100""",
+                    """SELECT c.id,substr(v.key,8) AS chat_id,v.val AS marker FROM sys_cache v
+                   LEFT JOIN conversations c ON c.chat_id=substr(v.key,8)
+                   WHERE v.key GLOB 'verify:*' AND CAST(v.val AS REAL)<=? LIMIT 100""",
                     (time.time(),),
                 )
             ]
@@ -404,25 +440,20 @@ class FeishuEvents:
         # Register the verification gates before any other loop or route can send.
         await run_io(lambda: self._verify_targets(True))
 
+    async def membership(self, chat):
+        tenant = await self.reply.system.get_sys_cache(f"tenant:{chat}")
+        if tenant and self.config.feishu_tenant_key and tenant != self.config.feishu_tenant_key:
+            return None
+        try:
+            async with asyncio.timeout(4):
+                return await self.reply.delivery.feishu.is_in_chat(chat)
+        except Exception as exc:
+            log.warning("group membership unknown error=%s", type(exc).__name__)
+            return None
+
     async def verify(self, startup=False):
         async def check(row):
-            chat = row["chat_id"]
-            tenant = await self.reply.system.get_sys_cache(f"tenant:{chat}")
-            status = None
-            if (
-                not tenant
-                or not self.config.feishu_tenant_key
-                or tenant == self.config.feishu_tenant_key
-            ):
-                try:
-                    async with asyncio.timeout(4):
-                        status = await self.reply.delivery.feishu.is_in_chat(chat)
-                except Exception as exc:
-                    log.warning(
-                        "group membership unknown conversation=%d error=%s",
-                        row["id"],
-                        type(exc).__name__,
-                    )
+            status = await self.membership(row["chat_id"])
             await run_io(lambda: self._verified(row, status))
 
         rows = await run_io(lambda: self._verify_targets(startup))

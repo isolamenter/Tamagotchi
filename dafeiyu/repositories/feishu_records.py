@@ -7,7 +7,7 @@ import uuid
 from collections import Counter
 
 from dafeiyu.integrations.feishu_client import DeliveryRejected
-from dafeiyu.repositories.conversation_repo import active_group
+from dafeiyu.repositories.conversation_repo import AdmissionPending, active_group
 from dafeiyu.repositories.sqlite import run_io
 from dafeiyu.repositories.visibility import (
     publication_blocked,
@@ -78,7 +78,7 @@ def reaction(conn, tenant, event, add):
     cid, chat = target
     if (
         (event.get("chat") and event["chat"] != chat)
-        or not active_group(conn, cid)
+        or (add and not active_group(conn, cid))
         or recalled(conn, chat, mid)
     ):
         return True
@@ -401,6 +401,8 @@ class FeishuRecords:
             with self.db.connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 cid = item.conversation_id
+                if value(conn, f"verify:{item.chat_id}"):
+                    raise AdmissionPending
                 if not active_group(conn, cid, item.chat_id) or recalled(
                     conn, item.chat_id, item.message_id
                 ):

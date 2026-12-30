@@ -29,6 +29,21 @@ def write(conn, key, value):
     conn.execute("INSERT OR REPLACE INTO sys_cache(key,val) VALUES(?,?)", (key, encode(value)))
 
 
+def reserve_reflection_call(conn, cid, job, day, now, opts):
+    """Independent and linked reviews spend the same per-group calendar budget."""
+    key = f"life_budget:{cid}"
+    budget = read(conn, key)
+    calls = max(
+        budget["calls"] if budget.get("day") == day else 0,
+        job.get("calls", 0) if job.get("day") == day else 0,
+    )
+    if calls >= opts["max_calls_per_day"] or now < job.get("retry", 0):
+        return False
+    job.update(day=day, calls=calls + 1, retry=now + opts["retry_sec"])
+    write(conn, key, dict(format=1, day=day, calls=calls + 1))
+    return True
+
+
 class ReflectionRepository:
     def __init__(self, db: Database):
         self.db = db
@@ -82,15 +97,9 @@ class ReflectionRepository:
                     step=0,
                     people={},
                 )
-            if job.get("day") != day:
-                job.update(day=day, calls=0)
-            if job["calls"] >= opts["max_calls_per_day"] or now < job.get("retry", 0):
+            if not reserve_reflection_call(conn, cid, job, day, now, opts):
                 return None
-            job.update(
-                calls=job["calls"] + 1,
-                retry=now + opts["retry_sec"],
-                visibility=revision(conn, cid),
-            )
+            job["visibility"] = revision(conn, cid)
             write(conn, key, job)
             return job
 

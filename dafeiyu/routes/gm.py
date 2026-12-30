@@ -128,8 +128,13 @@ async def rename_conversation(req: Request, conversation_id: int, body: NameRequ
 
 @router.patch("/conversations/{conversation_id}/enabled")
 async def set_group_enabled(req: Request, conversation_id: int, body: GroupStatus):
-    await target(req, conversation_id, local=True)
-    repo = req.app.state.container.conversation_repo
+    _, chat = await target(req, conversation_id, local=True)
+    container = req.app.state.container
+    repo = container.conversation_repo
+    if body.enabled:
+        kind = await container.system_repo.get_sys_cache(f"chat_type:{conversation_id}")
+        if kind == "disabled" and not await container.services.events.membership(chat):
+            raise HTTPException(409, "无法确认机器人仍在群中，请核对后重试")
     if not await repo.set_group_enabled(conversation_id, body.enabled):
         raise HTTPException(409, "仅可更改已确认群聊的启用状态")
     return {"ok": True, "group_enabled": body.enabled}

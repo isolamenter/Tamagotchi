@@ -9,12 +9,23 @@ import time
 from dataclasses import dataclass
 
 from dafeiyu.domain.conversation import ConversationContext
-from dafeiyu.domain.feishu_content import message_body, post_parts, shared_summary, string
+from dafeiyu.domain.feishu_content import (
+    DECLINE_MEDIA,
+    message_body,
+    post_parts,
+    shared_summary,
+    string,
+)
 from dafeiyu.domain.image import image_type
 from dafeiyu.integrations.feishu_client import FeishuClient
 from dafeiyu.integrations.llm_client import LLMClient
 from dafeiyu.integrations.voice import MAX_BYTES, SAMPLE_BYTES_PER_SEC, decode_pcm, requests_voice
-from dafeiyu.repositories.conversation_repo import ConversationRepository, active_group
+from dafeiyu.repositories.conversation_repo import (
+    AdmissionPending,
+    ConversationRepository,
+    active_group,
+)
+from dafeiyu.repositories.feishu_records import inbox_key
 from dafeiyu.repositories.message_repo import MessageRepository
 from dafeiyu.repositories.sqlite import run_io
 from dafeiyu.repositories.sticker_repo import TEACHING, WITHDRAW, StickerRepository
@@ -25,10 +36,6 @@ from dafeiyu.repositories.voice_usage import measure_voice
 log = logging.getLogger("dafeiyu")
 MEDIA = {"audio", "file", "media", "sticker"}
 REQUEST_MEDIA = re.compile("语音|转写|转文字|听听|听一下|附件|文件|视频|读一下|看看|分析|总结")
-DECLINE_MEDIA = re.compile(
-    r"忽略|跳过|不要了|不用了|免了|算了|别管|(?:别|不要|不想|不需要|不用|不必|无需|禁止|不允许|不许|不授权|拒绝|停止|取消|请勿)"
-    r"[^，。！？!?,\n]{0,20}(?:转写|转录|转文字|转成|转为|上传|下载|解析|识别|提取|处理|打开|分析|总结|听|读|看)"
-)
 MEMBER_NAMES_TTL_SEC = 600
 MEMBER_NAMES_TIMEOUT_SEC = 0.5
 
@@ -99,8 +106,10 @@ class IncomingService:
             names = json.loads(cached)
         return names.get(open_id, "")
 
-    async def _usable(self, cid: int, *ids: str) -> bool:
+    async def _usable(self, cid: int, *ids: str, durable=False) -> bool:
         if not await self.conversations.is_active_group(cid):
+            if durable:
+                raise AdmissionPending
             return False
         for mid in ids:
             if mid and await self.messages.is_recalled(cid, mid):
@@ -272,7 +281,10 @@ class IncomingService:
             kind == "text" and not isinstance(data.get("text"), str)
         ):
             return None
-        cid, allowed = await self.conversations.confirm_group_event(chat_id)
+        pending_key = inbox_key(chat_id, message_id) if "accepted_revision" in event else ""
+        cid, allowed = await self.conversations.confirm_group_event(
+            chat_id, pending_key=pending_key
+        )
         if not allowed:
             return None
         mentions = [
@@ -289,13 +301,20 @@ class IncomingService:
             try:
                 bot_id = await self.feishu.get_bot_open_id()
             except Exception as exc:
+                if pending_key:
+                    # Without the bot ID an @ cannot safely become an observer message.
+                    raise
                 log.warning("bot identity unavailable: %s", type(exc).__name__)
         direct = bool(bot_id) and any(m["id"]["open_id"] == bot_id for m in mentions)
         if cid is None:
             if not direct:
                 return None
-            cid = await self.conversations.get_or_create_conversation(chat_id)
-        if not await self._usable(cid, message_id):
+            cid = await self.conversations.get_or_create_conversation(
+                chat_id, pending_key=pending_key
+            )
+            if cid is None:
+                return None
+        if not await self._usable(cid, message_id, durable=bool(pending_key)):
             return None
         try:
             sent_at = float(message.get("create_time", "")) / 1000
@@ -314,11 +333,15 @@ class IncomingService:
         media_source_id = ""
         persisted_text = None
         if kind == "image":
-            text = await self.caption(message_id, data.get("image_key") or "", cid)
+            if not DECLINE_MEDIA.search(string(data.get("text")) + string(data.get("caption"))):
+                text = await self.caption(message_id, data.get("image_key") or "", cid)
         elif kind == "post":
-            parts, originals = [], []
-            remaining = 4
-            for human, key in post_parts(data, mentions, bot_id, people):
+            # A refusal may follow the image, even in a later paragraph.
+            segments = list(post_parts(data, mentions, bot_id, people))
+            evidence_text = "".join(human for human, key in segments if not key).strip()
+            parts = []
+            remaining = 0 if DECLINE_MEDIA.search(evidence_text) else 4
+            for human, key in segments:
                 if key:
                     parts.append(
                         await self.caption(message_id, key, cid) if remaining else "【图片未读取】"
@@ -326,9 +349,7 @@ class IncomingService:
                     remaining = max(0, remaining - 1)
                 else:
                     parts.append(human)
-                    originals.append(human)
             text = "".join(parts).strip()
-            evidence_text = "".join(originals).strip()
         elif kind == "text":
             text = self.context.clean_text(data["text"], mentions, bot_id)
             evidence_text = text
@@ -412,7 +433,7 @@ class IncomingService:
         if not text and not fallback:
             fallback = "empty_text"
         sender_name = await self.display_name(chat_id, sender_id) if text else ""
-        if not await self._usable(cid, message_id, media_source_id):
+        if not await self._usable(cid, message_id, media_source_id, durable=bool(pending_key)):
             return None
         return IncomingMessage(
             message_id=message_id,

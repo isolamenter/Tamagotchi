@@ -8,7 +8,13 @@ from dafeiyu.repositories.creation_repo import load_creations, save_creations
 from dafeiyu.repositories.feishu_records import daily_feedback
 from dafeiyu.repositories.identity_repo import HUMAN_SOURCES, IdentityRepository, restricted_authors
 from dafeiyu.repositories.publication_repo import save_materials
-from dafeiyu.repositories.reflection_repo import HUMAN, ReflectionRepository, read, write
+from dafeiyu.repositories.reflection_repo import (
+    HUMAN,
+    ReflectionRepository,
+    read,
+    reserve_reflection_call,
+    write,
+)
 from dafeiyu.repositories.visibility import CONTEXT, PUBLIC, publication_blocked, revision
 
 # Both filters apply per message, even when arrival order differs from event time.
@@ -140,15 +146,11 @@ class DailyLifeRepository:
             if job["format"] != 1 or job["cid"] != cid:
                 raise ValueError("invalid life checkpoint")
             # The calendar budget survives completion of a previous day's backlog.
-            budget = read(conn, f"life_budget:{cid}")
-            calls = budget["calls"] if budget.get("day") == day else 0
-            if calls >= opts["max_calls_per_day"] or job["retry"] > now:
+            if not reserve_reflection_call(conn, cid, job, day, now, opts):
                 # Completing older work may have used today's last call.
                 if "calls" not in job:
                     write(conn, key, job)
                 return None
-            job.update(calls=calls + 1, retry=now + opts["retry_sec"], day=day)
-            write(conn, f"life_budget:{cid}", dict(format=1, day=day, calls=calls + 1))
             write(conn, key, job)
             return job
 

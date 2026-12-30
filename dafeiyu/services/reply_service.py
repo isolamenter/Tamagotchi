@@ -9,7 +9,7 @@ from weakref import WeakValueDictionary
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext, spoken_name
-from dafeiyu.domain.feishu_content import message_body, post_parts
+from dafeiyu.domain.feishu_content import DECLINE_MEDIA, message_body, post_parts
 from dafeiyu.domain.reply import ConversationDecision, GeneratedReply, reply_json_schema
 from dafeiyu.integrations.feishu_client import DeliveryRejected
 from dafeiyu.integrations.llm_client import ContentBlockedError, LLMClient
@@ -201,10 +201,17 @@ class ReplyService:
         people: dict[str, str] = {}
         history, state = await self.conversations.load_conversation_context(conversation_id)
         thread = items[-1].thread_id
+        declined = {
+            item.parent_id
+            for item in items
+            if item.parent_id and DECLINE_MEDIA.search(item.evidence_text or "")
+        }
         history = [
             row
             for row in history
-            if row["id"] not in current_ids and row.get("thread_id", "") == thread
+            if row["id"] not in current_ids
+            and row.get("thread_id", "") == thread
+            and row.get("source_message_id") not in declined
         ]
         feedback = await self.messages.feedback(
             conversation_id, [r["source_message_id"] for r in history[-15:]]
@@ -214,7 +221,10 @@ class ReplyService:
                 row["content"] += "\n【当时的表情汇总，仅供理解气氛】" + json.dumps(info)
         query = "\n".join(item.text for item in items)
         quoted_contexts = [
-            await self._quoted_context(conversation_id, item.parent_id) for item in items
+            ""
+            if item.parent_id in declined
+            else await self._quoted_context(conversation_id, item.parent_id)
+            for item in items
         ]
         await self.messages.check_inputs(conversation_id, visibility, items)
         # Style examples are independent of who is being discussed; recall is not.
@@ -337,7 +347,7 @@ class ReplyService:
             return
         chat = envelope["chat_id"]
         durable = "accepted_revision" in event
-        lane = chat, str(envelope.get("thread_id") or "")
+        lane = chat, "" if event.get("awaiting_admission") else str(envelope.get("thread_id") or "")
         # FIFO parsing prevents slow media from being overtaken. Release before
         # debounce/generation so later messages can still join the batch.
         gate = self.parse_locks.setdefault(lane, asyncio.Lock())
@@ -370,9 +380,9 @@ class ReplyService:
                 message = replace(message, accepted_revision=accepted)
                 if await self.messages.stopped_since(conversation_id, accepted):
                     return
-                if not await self.conversations.is_active_group(
-                    conversation_id, message.chat_id
-                ) or await self.messages.is_recalled(conversation_id, message.message_id):
+                if not await self.conversations.is_active_group(conversation_id, message.chat_id):
+                    return 0 if durable else None
+                if await self.messages.is_recalled(conversation_id, message.message_id):
                     return
                 if message.sender_open_id and message.content_kind in ("text", "post"):
                     await self.messages.preferences_from_text(message)

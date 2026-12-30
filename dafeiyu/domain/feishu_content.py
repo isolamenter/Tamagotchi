@@ -5,6 +5,11 @@ from __future__ import annotations
 import json
 import re
 
+DECLINE_MEDIA = re.compile(
+    r"忽略|跳过|不要了|不用了|免了|算了|别管|(?:别|不要|不想|不需要|不用|不必|无需|禁止|不允许|不许|不授权|拒绝|停止|取消|请勿)"
+    r"[^，。！？!?,\n]{0,20}(?:转写|转录|转文字|转成|转为|上传|下载|解析|识别|提取|处理|打开|分析|总结|听|读|看)"
+)
+
 
 def string(value) -> str:
     return value if isinstance(value, str) else ""

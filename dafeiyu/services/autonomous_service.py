@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 
 from dafeiyu.config import AppConfig
 from dafeiyu.domain.conversation import ConversationContext, spoken_name
+from dafeiyu.domain.feishu_content import DECLINE_MEDIA
 from dafeiyu.domain.participation import (
     INVITATION_INSTRUCTION,
     PARTICIPATION_JSON_SCHEMA,
@@ -50,6 +51,16 @@ class Evaluation:
     choice: Participation
     rows: list[dict]
     observed: int
+
+
+def _declined_parents(rows):
+    return {
+        r["parent_id"]
+        for r in rows
+        if r.get("parent_id")
+        and r.get("role") == "user"
+        and DECLINE_MEDIA.search(r.get("evidence_text") or "")
+    }
 
 
 class AutonomousService:
@@ -151,7 +162,13 @@ class AutonomousService:
             history, _ = await self.conversations.load_conversation_context(conversation_id)
             if targets:
                 thread = targets[-1].get("thread_id", "")
-                history = [r for r in history if r.get("thread_id", "") == thread]
+                declined = _declined_parents(targets)
+                history = [
+                    r
+                    for r in history
+                    if r.get("thread_id", "") == thread
+                    and r.get("source_message_id") not in declined
+                ]
             await self.messages.check_inputs(conversation_id, visibility_revision, public=True)
             recall, (examples, ids) = await asyncio.gather(
                 self.memory.build_recall_block(
@@ -373,13 +390,14 @@ class AutonomousService:
         by_mid = {r["source_message_id"]: r for r in rows if r.get("source_message_id")}
         people = {}
         threads = {}
+        declined = _declined_parents(rows)
         feedback = await self.messages.feedback(cid, list(by_mid))
         for i, row in enumerate(reversed(rows), 1):
             row["label"] = f"M{i}"
         for r in rows:
             parent_id = r.get("parent_id") or links.get(r.get("source_message_id"))
             quote = ""
-            if parent_id:
+            if parent_id and parent_id not in declined:
                 parent = by_mid.get(parent_id) or await self.messages.find_by_source_message_id(
                     cid, parent_id
                 )
@@ -418,6 +436,8 @@ class AutonomousService:
     async def _decide_participation(
         self, cid, rows, state, now, fresh_ids, *, fast=False, visibility=None
     ) -> Participation:
+        declined = _declined_parents(r for r in rows if r["id"] in fresh_ids)
+        rows = [r for r in rows if r.get("source_message_id") not in declined]
         await self._annotate(cid, rows)
         lines = [("[新消息] " if r["id"] in fresh_ids else "[较早消息] ") + r["line"] for r in rows]
         user_payload = (

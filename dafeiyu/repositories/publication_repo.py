@@ -369,6 +369,7 @@ class PublicationRepository:
                     and not limits.affects_history(conn, cid, _dream_item(conn, cid, row))
                 ):
                     payload["recent"].append(row["content"][:120])
+                    guard.setdefault("recent_dream_ids", []).append(row["id"])
         guard["recent"] = bool(payload["recent"])
         return payload, guard
 
@@ -416,6 +417,19 @@ class PublicationRepository:
             return False
         notices = _human_sources(conn, cid, snapshot.get("pauses", {}).values())
         limits = Restrictions(conn, cid, guard["kind"], [*notices, *updates], now)
+        if guard["kind"] == "dream" and guard["recent"]:
+            # A sequel may rely on recent dreams even when it uses no numbered
+            # material. Never infer those sources from today's latest two rows.
+            if not guard.get("recent_dream_ids"):
+                return False
+            for mid in guard["recent_dream_ids"]:
+                row = conn.execute(
+                    f"""SELECT id,content FROM messages WHERE conversation_id=? AND id=?
+                        AND role='assistant' AND source='dream' AND {CONTEXT}""",
+                    (cid, mid),
+                ).fetchone()
+                if not row or limits.affects_history(conn, cid, _dream_item(conn, cid, row)):
+                    return False
         # Before writing, all offered details will reach Chat. Afterwards only
         # the materials used by the article can invalidate its delivery.
         offered = guard["offered"]
