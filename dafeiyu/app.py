@@ -105,7 +105,7 @@ def build_container(config: AppConfig) -> AppContainer:
     memory.identities = identities
     consolidation = ConsolidationService(config, runtime, state, identities, memory, llm)
     observer = ObserverService(config, runtime, messages, memory, conversations)
-    incoming = IncomingService(context, system, feishu_client, llm, conversations)
+    incoming = IncomingService(context, system, feishu_client, llm, conversations, runtime)
     reflection = ReflectionService(config, state, db, llm, observer)
     delivery = DeliveryService(
         config, runtime, conversations, messages, feishu_client, llm, reflection

@@ -32,12 +32,16 @@ from dafeiyu.repositories.sticker_repo import TEACHING, WITHDRAW, StickerReposit
 from dafeiyu.repositories.system_repo import SystemRepository
 from dafeiyu.repositories.visibility import put, recalled, value
 from dafeiyu.repositories.voice_usage import measure_voice
+from dafeiyu.runtime import RuntimeState, metrics
 
 log = logging.getLogger("dafeiyu")
 MEDIA = {"audio", "file", "media", "sticker"}
 REQUEST_MEDIA = re.compile("语音|转写|转文字|听听|听一下|附件|文件|视频|读一下|看看|分析|总结")
-MEMBER_NAMES_TTL_SEC = 600
-MEMBER_NAMES_TIMEOUT_SEC = 0.5
+MEMBER_NAMES_TTL_SEC = 1800
+MEMBER_NAMES_REFRESH_AHEAD_SEC = 300
+MEMBER_NAMES_TIMEOUT_SEC = 5
+MEMBER_NAMES_WAIT_SEC = 0.5
+MEMBER_NAMES_RETRY_SEC = 30
 
 
 @dataclass(frozen=True)
@@ -74,37 +78,54 @@ class IncomingService:
         feishu: FeishuClient,
         llm: LLMClient,
         conversations: ConversationRepository,
+        runtime: RuntimeState,
     ):
         self.context, self.system, self.feishu, self.llm = context, system, feishu, llm
         self.conversations = conversations
         self.messages = MessageRepository(conversations.db)
         self.stickers = StickerRepository(conversations.db)
+        self.runtime = runtime
+        self.name_refreshes: dict[str, asyncio.Task] = {}
+
+    async def _refresh_names(self, chat: str) -> None:
+        started = time.monotonic()
+        try:
+            await self.system.set_sys_cache(f"member_refresh:{chat}", "1", MEMBER_NAMES_RETRY_SEC)
+            async with asyncio.timeout(MEMBER_NAMES_TIMEOUT_SEC):
+                names = await self.feishu.chat_member_names(chat)
+            stored = bool(names) and await self.system.store_member_names(
+                chat, json.dumps(names, ensure_ascii=False), MEMBER_NAMES_TTL_SEC
+            )
+            metrics.info(
+                "member lookup count=%d stored=%s ms=%.1f",
+                len(names),
+                stored,
+                (time.monotonic() - started) * 1000,
+            )
+        except Exception as exc:
+            log.warning(
+                "chat member names unavailable: %s ms=%.1f",
+                type(exc).__name__,
+                (time.monotonic() - started) * 1000,
+            )
+        finally:
+            self.name_refreshes.pop(chat, None)
 
     async def display_name(self, chat_id: str, open_id: str) -> str:
-        """Feishu group display name for presentation only; "" when unavailable.
-
-        Cached per chat, never written as an alias or personal fact.
-        """
+        """Wait briefly on cold start. Slow lookups continue for subsequent messages."""
         if not open_id:
             return ""
-        key = f"chat_member_names:{chat_id}"
-        cached = await self.system.get_sys_cache(key)
-        if cached is None:
-            try:
-                async with asyncio.timeout(MEMBER_NAMES_TIMEOUT_SEC):
-                    names = await self.feishu.chat_member_names(chat_id)
-            except Exception as exc:
-                logging.getLogger("dafeiyu").warning(
-                    "chat member names unavailable: %s", type(exc).__name__
-                )
-                names = {}
-            # Failures are cached too, so a missing scope is not retried on every message.
-            await self.system.set_sys_cache(
-                key, json.dumps(names, ensure_ascii=False), MEMBER_NAMES_TTL_SEC
-            )
-        else:
-            names = json.loads(cached)
-        return names.get(open_id, "")
+        cached, refresh = await self.system.member_names(chat_id, MEMBER_NAMES_REFRESH_AHEAD_SEC)
+        task = self.name_refreshes.get(chat_id)
+        if refresh and task is None:
+            task = self.runtime.spawn(self._refresh_names(chat_id))
+            self.name_refreshes[chat_id] = task
+        metrics.info("member names cache_hit=%s refreshing=%s", bool(cached), task is not None)
+        if not cached and task:
+            done, _ = await asyncio.wait({task}, timeout=MEMBER_NAMES_WAIT_SEC)
+            if done:
+                cached = await self.system.get_sys_cache(f"chat_member_names:{chat_id}")
+        return json.loads(cached).get(open_id, "") if cached else ""
 
     async def _usable(self, cid: int, *ids: str, durable=False) -> bool:
         if not await self.conversations.is_active_group(cid):

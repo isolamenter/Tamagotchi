@@ -122,6 +122,57 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("CAROL_PROFILE_FACT", prompt)
         self.assertFalse(self.c.feishu.calls)
 
+    def participant_rows(self):
+        prompt = "\n".join(m["content"] for m in self.c.llm.chat_calls[-1])
+        data = prompt.split("【本轮人物对照表，", 1)[1].splitlines()[1]
+        return {r["编号"]: r for r in json.loads(data)}
+
+    async def test_alternating_self_introductions_keep_speakers_without_recall(self):
+        self.seed_alias("alice", "小夏")
+        self.seed_alias("bob", "小林")
+        self.seed_alias("carol", "无关群友")
+        for person, text in (
+            ("bob", "我是彩虹祥子"),
+            ("alice", "我是主任"),
+            ("alice", "我是主人"),
+            ("bob", "他是柜子"),
+        ):
+            await self.c.message_repo.append_message(self.cid, "user", text, sender_open_id=person)
+        await self.seed_profile("alice", "PRIVATE_PROFILE")
+        item = replace(self.incoming("我是谁"), sender_name="")
+        self.c.llm.decision_responses.append(dialogue_decision([], need_memory=False))
+        with self.assertLogs("dafeiyu.metrics", "INFO") as logs:
+            await self.c.services.reply.generate(self.cid, [item], set())
+        rows = self.participant_rows()
+        self.assertEqual(set(rows), {"P1", "P2"})
+        self.assertEqual(rows["P1"], {"编号": "P1", "当前发言": [1], "已确认称呼": ["小夏"]})
+        self.assertEqual(rows["P2"], {"编号": "P2", "已确认称呼": ["小林"]})
+        prompt = "\n".join(m["content"] for m in self.c.llm.chat_calls[-1])
+        for text in ("【P2】我是彩虹祥子", "【P1】我是主人", "【P1】我是谁"):
+            self.assertIn(text, prompt)
+        for value in ("alice", "bob", "无关群友", "PRIVATE_PROFILE"):
+            self.assertNotIn(value, prompt)
+        log = next(line for line in logs.output if "reply participants" in line)
+        self.assertIn("selected=[]", log)
+        for value in ("alice", "bob", "小夏", "我是谁"):
+            self.assertNotIn(value, log)
+
+    async def test_ambiguous_batch_keeps_explicit_roles_without_extra_profiles(self):
+        for oid in ("alice", "bob", "carol"):
+            self.seed_alias(oid, "同名")
+            await self.seed_profile(oid, "PRIVATE_PROFILE")
+        first = self.incoming("@同名 他是谁", mentions=({"open_id": "bob", "name": "同名"},))
+        second = replace(self.incoming("我呢"), sender_open_id="carol", sender_name="同名")
+        self.c.llm.decision_responses.append(dialogue_decision(["bob"], ambiguous=True))
+        await self.c.services.reply.generate(self.cid, [first, second], set())
+        rows = self.participant_rows()
+        self.assertEqual(rows["P1"]["当前发言"], [1])
+        self.assertEqual(rows["P3"]["当前发言"], [2])
+        self.assertTrue(rows["P2"]["本轮被提及"])
+        self.assertNotIn("当前发言", rows["P2"])
+        self.assertEqual(rows["P2"]["已确认称呼"], ["同名"])
+        self.assertNotIn("PRIVATE_PROFILE", str(self.c.llm.chat_calls[-1]))
+
     async def test_grounded_pronoun_uses_recent_sender_and_mention_context(self):
         await self.seed_profile("bob", "BOB_PRONOUN_FACT", vector=[1, 0, 0])
         await self.c.message_repo.append_message(

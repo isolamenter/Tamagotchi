@@ -119,6 +119,7 @@ class MemoryService:
         subject_ids: set[str] | None = None,
         *,
         people: dict[str, str] | None = None,
+        identity_block: str | None = None,
         expected_revision: int | None = None,
     ) -> str:
         if people is None:
@@ -147,11 +148,9 @@ class MemoryService:
         for card in scoped:
             cards_by_id.setdefault(card["id"], card)
         cards = list(cards_by_id.values())[:14]
-        identity = (
-            await self.identities.render(conversation_id, subjects, people)
-            if self.identities is not None
-            else ""
-        )
+        if identity_block is None and self.identities is not None:
+            identity_block = await self.identities.render(conversation_id, subjects, people)
+        identity = "\n" + identity_block.lstrip("\n") if identity_block else ""
         selected = []
         block = ""
         for card in cards:

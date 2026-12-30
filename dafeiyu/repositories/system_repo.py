@@ -4,12 +4,48 @@ import asyncio
 import sqlite3
 import time
 
-from dafeiyu.repositories.sqlite import Database
+from dafeiyu.repositories.sqlite import Database, run_io
 
 
 class SystemRepository:
     def __init__(self, db: Database):
         self.db = db
+
+    async def member_names(self, chat: str, refresh_ahead: float) -> tuple[str | None, bool]:
+        def read():
+            now = time.time()
+            with self.db.connect() as conn:
+                rows = conn.execute(
+                    "SELECT key,val,expires_at FROM sys_cache WHERE key IN (?,?) AND expires_at>?",
+                    (f"chat_member_names:{chat}", f"member_refresh:{chat}", now),
+                ).fetchall()
+            active = {row["key"]: row for row in rows}
+            cached = active.get(f"chat_member_names:{chat}")
+            due = not cached or cached["expires_at"] - now <= refresh_ahead
+            return (
+                cached["val"] if cached else None
+            ), due and f"member_refresh:{chat}" not in active
+
+        return await run_io(read)
+
+    async def store_member_names(self, chat: str, names: str, ttl: float) -> bool:
+        # Membership events delete the refresh marker, invalidating in-flight results.
+        def write():
+            with self.db.connect() as conn:
+                return bool(
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sys_cache(key,val,expires_at) "
+                        "SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM sys_cache WHERE key=?)",
+                        (
+                            f"chat_member_names:{chat}",
+                            names,
+                            time.time() + ttl,
+                            f"member_refresh:{chat}",
+                        ),
+                    ).rowcount
+                )
+
+        return await run_io(write)
 
     def _get_sys_cache(self, key: str) -> str | None:
         now = time.time()

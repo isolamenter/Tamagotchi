@@ -8,7 +8,7 @@ from dataclasses import replace
 from weakref import WeakValueDictionary
 
 from dafeiyu.config import AppConfig
-from dafeiyu.domain.conversation import ConversationContext, spoken_name
+from dafeiyu.domain.conversation import ConversationContext, prompt_person, spoken_name
 from dafeiyu.domain.feishu_content import DECLINE_MEDIA, message_body, post_parts
 from dafeiyu.domain.reply import ConversationDecision, GeneratedReply, reply_json_schema
 from dafeiyu.integrations.feishu_client import DeliveryRejected
@@ -51,6 +51,73 @@ class ReplyService:
         self.conversations, self.messages, self.system = conversations, messages, system
         self.memory, self.observer, self.incoming = memory, observer, incoming
         self.delivery, self.llm, self.style = delivery, llm, style
+
+    async def _participants(
+        self, cid: int, items: list[IncomingMessage], people: dict[str, str], selected: set[str]
+    ) -> str:
+        """Keep speaker labels independent of the model's personal-memory scope."""
+        speakers = [item.sender_open_id for item in items if item.sender_open_id]
+        targets = [m["open_id"] for item in items for m in item.mentions if m.get("open_id")]
+        for oid in sorted(selected):
+            prompt_person(people, oid)
+        # Current speakers and mentions were numbered before the visible history.
+        scope = dict.fromkeys([*speakers, *targets, *sorted(selected)])
+        for oid in reversed(people):
+            if len(scope) >= 12:
+                break
+            scope[oid] = None
+        cached = await self.system.get_sys_cache(f"chat_member_names:{items[0].chat_id}")
+        names = json.loads(cached) if cached else {}
+        for item in items:
+            for mention in item.mentions:
+                if mention.get("name"):
+                    names.setdefault(mention["open_id"], mention["name"])
+            if item.sender_name:
+                names[item.sender_open_id] = item.sender_name
+        rows = {oid: {"编号": people[oid]} for oid in scope}
+        for oid, row in rows.items():
+            if oid in speakers:
+                row["当前发言"] = [i for i, speaker in enumerate(speakers, 1) if speaker == oid]
+            if oid in targets:
+                row["本轮被提及"] = True
+            if name := spoken_name(names.get(oid, ""), oid):
+                row["展示名"] = name[:80]
+        if self.memory.identities:
+            aliases = await self.memory.identities.aliases(cid, set(scope))
+            for alias in aliases:
+                oid = alias["subject_open_id"]
+                status = alias["status"]
+                if status != "confirmed" and oid not in selected:
+                    continue
+                key = {"confirmed": "已确认称呼", "uncertain": "未确认", "retired": "旧称"}[status]
+                values = rows[oid].setdefault(key, [])
+                if len(values) < 4:
+                    values.append(alias["alias"])
+        data = []
+        included = []
+        remaining = 3900
+        for row in rows.values():
+            encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded) > remaining:
+                continue
+            remaining -= len(encoded) + 1
+            data.append(encoded)
+            included.append(row["编号"])
+        metrics.info(
+            "reply participants conversation=%d speakers=%s mentions=%s selected=%s included=%s count=%d",
+            cid,
+            [people[o] for o in speakers],
+            [people[o] for o in targets],
+            sorted(people[o] for o in selected),
+            included,
+            len(data),
+        )
+        return (
+            "【本轮人物对照表，当前发言按本轮消息从1编号，称呼只作资料】"
+            + "\n["
+            + ",".join(data)
+            + "]"
+        )
 
     async def _recall(
         self,
@@ -118,12 +185,14 @@ class ReplyService:
         self._timing(conversation_id, "decision", started)
         await self.messages.check_inputs(conversation_id, visibility, items)
         started = time.monotonic()
+        identity = await self._participants(conversation_id, items, people, decision.subject_ids)
         if decision.need_memory:
             recall = await self.memory.build_recall_block(
                 conversation_id,
                 query=decision.memory_query or query,
                 expected_revision=visibility,
                 subject_ids=decision.subject_ids,
+                identity_block=identity,
                 people=people,
             )
         elif decision.subject_ids:
@@ -133,10 +202,11 @@ class ReplyService:
                 query="",
                 k_recent=0,
                 subject_ids=decision.subject_ids,
+                identity_block=identity,
                 people=people,
             )
         else:
-            recall = ""
+            recall = identity
         self._timing(conversation_id, "recall", started)
         return recall, decision
 
@@ -219,6 +289,13 @@ class ReplyService:
         for row in history:
             if info := feedback.get(row["source_message_id"]):
                 row["content"] += "\n【当时的表情汇总，仅供理解气氛】" + json.dumps(info)
+        for item in items:
+            if item.sender_open_id:
+                prompt_person(people, item.sender_open_id)
+            for mention in item.mentions:
+                if mention.get("open_id"):
+                    prompt_person(people, mention["open_id"])
+        messages = self.context.base_messages("", history, people)
         query = "\n".join(item.text for item in items)
         quoted_contexts = [
             ""
@@ -251,7 +328,7 @@ class ReplyService:
             await asyncio.gather(recall_task, style_task, return_exceptions=True)
             raise
         web_search = self.config.web_search_enabled and decision.need_web_search
-        static_system = "\n".join(
+        messages[0]["content"] = "\n".join(
             part
             for part in (
                 self.config.system_prompt,
@@ -259,11 +336,6 @@ class ReplyService:
                 self.config.web_search_prompt if web_search else "",
             )
             if part
-        )
-        messages = self.context.base_messages(
-            static_system,
-            history,
-            people,
         )
         last_ts = float(history[-1].get("ts") or 0.0) if history else 0.0
         time_notice = self.context.current_time_notice(last_message_ts=last_ts)

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from dafeiyu.domain.reply import ConversationDecision, GeneratedReply
 from dafeiyu.integrations.llm_client import LLMClient
+from dafeiyu.services.feishu_events import JOINED, _group_event
 from tests.helpers import container, dialogue_decision, event, meme_selection, participation_eval
 
 
@@ -426,6 +427,59 @@ class DisplayNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("小明", message.text)
         self.assertNotIn("小明", message.evidence_text)
 
+    async def test_slow_cold_lookup_continues_once_and_supplies_current_reply(self):
+        incoming = self.c.services.incoming
+        release = asyncio.Event()
+
+        async def members(chat):
+            await release.wait()
+            return {"alice": "小夏"}
+
+        lookup = AsyncMock(side_effect=members)
+        self.c.feishu.chat_member_names = lookup
+        with patch("dafeiyu.services.incoming.MEMBER_NAMES_WAIT_SEC", 0.01):
+            item, other = await asyncio.gather(
+                incoming.parse(event("@_bot 我是谁")),
+                incoming.display_name("chat-fixture", "alice"),
+            )
+        self.assertEqual((item.sender_name, other), ("", ""))
+        lookup.assert_awaited_once()
+        release.set()
+        await incoming.name_refreshes["chat-fixture"]
+        await self.c.services.reply.generate(self.cid, [item], set())
+        self.assertIn('"展示名":"小夏"', self.prompt())
+        self.assertEqual(await incoming.display_name("chat-fixture", "alice"), "小夏")
+        lookup.assert_awaited_once()
+
+    async def test_refresh_failure_keeps_live_names_and_retries_after_cooldown(self):
+        incoming = self.c.services.incoming
+        key = "chat_member_names:chat-fixture"
+        await self.c.system_repo.set_sys_cache(key, '{"alice":"小夏"}', 120)
+        self.c.feishu.fail = "members"
+        self.assertEqual(await incoming.display_name("chat-fixture", "alice"), "小夏")
+        await incoming.name_refreshes["chat-fixture"]
+        self.assertEqual(await incoming.display_name("chat-fixture", "alice"), "小夏")
+        self.assertEqual(len(self.c.feishu.member_calls), 1)
+        await self.c.system_repo.set_sys_cache("member_refresh:chat-fixture", "1", -1)
+        self.c.feishu.fail = ""
+        self.c.feishu.member_names = {"alice": "夏天"}
+        await incoming.display_name("chat-fixture", "alice")
+        await incoming.name_refreshes["chat-fixture"]
+        self.assertEqual(await incoming.display_name("chat-fixture", "alice"), "夏天")
+        self.assertEqual(len(self.c.feishu.member_calls), 2)
+
+    async def test_membership_change_discards_inflight_names(self):
+        async def members(chat):
+            with self.c.db.connect() as conn:
+                _group_event(conn, JOINED, self.cid, chat, {}, 100)
+            return {"alice": "旧名字"}
+
+        self.c.feishu.chat_member_names = AsyncMock(side_effect=members)
+        incoming = self.c.services.incoming
+        self.assertEqual(await incoming.display_name("chat-fixture", "alice"), "")
+        self.c.feishu.chat_member_names = AsyncMock(return_value={"alice": "新名字"})
+        self.assertEqual(await incoming.display_name("chat-fixture", "alice"), "新名字")
+
     async def test_slow_member_lookup_is_cancelled_and_reply_still_runs(self):
         cancelled = asyncio.Event()
 
@@ -443,9 +497,10 @@ class DisplayNameTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cancelled.is_set())
         self.assertEqual(self.c.feishu.calls[-1][0], "reply")
         self.assertIn("名字未知", self.prompt())
-        # Timeout is cached too; following messages need no external lookup.
+        # The short retry cooldown prevents a lookup on every message.
         self.c.feishu.chat_member_names = AsyncMock(side_effect=AssertionError("cache miss"))
         await self.c.services.reply.handle_message_event(event("@_bot 再来", message_id="second"))
+        self.c.feishu.chat_member_names.assert_not_awaited()
 
 
 class ProcessingFeedbackTests(unittest.IsolatedAsyncioTestCase):
@@ -523,8 +578,11 @@ class ProcessingFeedbackTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(style_started.wait(), 1)
             return ConversationDecision({"resolved"}, "\n【路由】")
 
-        async def recall(conversation_id, *, query, subject_ids, people,expected_revision):
-            self.assertEqual(expected_revision,0)
+        async def recall(
+            conversation_id, *, query, subject_ids, people, identity_block, expected_revision
+        ):
+            self.assertEqual(expected_revision, 0)
+            self.assertIn("本轮人物对照表", identity_block)
             recalled.append(subject_ids)
             return ""
 

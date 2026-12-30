@@ -159,11 +159,10 @@ class FeishuClient:
                 label="chat members",
                 params=params,
             )
-            if not data or data.get("code") != 0:
-                raise RuntimeError(
-                    "Feishu chat members failed (code=%s)"
-                    % (data.get("code") if isinstance(data, dict) else "invalid_response")
-                )
+            if not isinstance(data, dict) or data.get("code") != 0:
+                code = data.get("code") if isinstance(data, dict) else None
+                log.warning("chat members failed code=%s", code if type(code) is int else "invalid")
+                raise RuntimeError("Feishu chat members failed")
             body = data.get("data") or {}
             for item in body.get("items") or []:
                 open_id, name = item.get("member_id"), (item.get("name") or "").strip()

@@ -38,7 +38,10 @@ def _stamp(raw):
 
 
 def _group_event(conn, kind, cid, chat, event, stamp):
-    conn.execute("DELETE FROM sys_cache WHERE key=?", (f"chat_member_names:{chat}",))
+    conn.execute(
+        "DELETE FROM sys_cache WHERE key IN (?,?)",
+        (f"chat_member_names:{chat}", f"member_refresh:{chat}"),
+    )
     if kind in {ADDED, REMOVED, DISBANDED}:
         key = f"membership:{chat}"
         previous = json.loads(value(conn, key, "{}"))
