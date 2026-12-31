@@ -6,7 +6,7 @@ import time
 import uuid
 from collections import Counter
 
-from dafeiyu.integrations.feishu_client import DeliveryRejected
+from dafeiyu.integrations.feishu_client import DeliveryRejected, UnreviewedInputs
 from dafeiyu.repositories.conversation_repo import AdmissionPending, active_group
 from dafeiyu.repositories.sqlite import run_io
 from dafeiyu.repositories.visibility import (
@@ -243,7 +243,7 @@ class FeishuRecords:
                 if recalled(conn, chat, reply_to):
                     raise DeliveryRejected("recalled target")
                 if source in ("dream", "diary", "proactive") and publication_blocked(conn, cid):
-                    raise DeliveryRejected("unreviewed inputs")
+                    raise UnreviewedInputs("unreviewed inputs")
                 for ref in refs:
                     if isinstance(ref, str):
                         from dafeiyu.repositories.campaign_repo import available_work
@@ -355,20 +355,21 @@ class FeishuRecords:
         def read():
             with self.db.connect() as conn:
                 conn.execute("BEGIN")
-                return (
-                    active_group(conn, cid)
-                    and revision(conn, cid) == expected
-                    and (not public or not publication_blocked(conn, cid))
-                    and not any(
-                        recalled(conn, item.chat_id, source)
-                        for item in items
-                        for source in (item.message_id, item.media_source_id)
-                        if source
-                    )
-                )
+                if not active_group(conn, cid):
+                    raise DeliveryRejected("inactive group")
+                if revision(conn, cid) != expected:
+                    raise DeliveryRejected("visibility changed")
+                if any(
+                    recalled(conn, item.chat_id, source)
+                    for item in items
+                    for source in (item.message_id, item.media_source_id)
+                    if source
+                ):
+                    raise DeliveryRejected("recalled input")
+                if public and publication_blocked(conn, cid):
+                    raise UnreviewedInputs("unreviewed inputs")
 
-        if not await run_io(read):
-            raise DeliveryRejected("input changed")
+        await run_io(read)
 
     async def review_contribution_withdrawal(self, item):
         """Only unambiguous first-person commands. Never interpret transcripts or quotes."""

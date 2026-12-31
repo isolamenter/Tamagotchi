@@ -22,6 +22,7 @@ from dafeiyu.domain.participation import (
 from dafeiyu.domain.publication import restricted
 from dafeiyu.domain.reply import GeneratedReply, reply_json_schema
 from dafeiyu.domain.state import StateDomain
+from dafeiyu.integrations.feishu_client import UnreviewedInputs
 from dafeiyu.integrations.llm_client import LLMClient
 from dafeiyu.repositories.conversation_repo import ConversationRepository
 from dafeiyu.repositories.message_repo import MessageRepository
@@ -590,6 +591,11 @@ class AutonomousService:
                     await self._react_quietly(target.get("source_message_id"), choice.reaction)
             if choice.action in ("reply", "brief", "invite"):
                 return Evaluation(choice, rows, observed)
+        except UnreviewedInputs:
+            metrics.info(
+                "interjection dropped conversation=%d stage=evaluation reason=unreviewed_inputs",
+                cid,
+            )
         except Exception as exc:
             log.warning(
                 "interjection evaluation failed conversation=%d error=%s", cid, type(exc).__name__
@@ -740,7 +746,15 @@ class AutonomousService:
     async def maybe_interject(
         self, conversation_id: int, chat_id: str, *, fast: bool = False
     ) -> bool:
-        cid = conversation_id
+        try:
+            return await self._maybe_interject(conversation_id, chat_id, fast=fast)
+        except UnreviewedInputs:
+            metrics.info(
+                "interjection dropped conversation=%d reason=unreviewed_inputs", conversation_id
+            )
+            return False
+
+    async def _maybe_interject(self, cid: int, chat_id: str, *, fast: bool) -> bool:
         lock = self.runtime.chat_lock(cid)
         revision = self.runtime.dialogue_revision.get(cid, 0)
         if (
@@ -805,6 +819,8 @@ class AutonomousService:
                             action = await self._review_changes(
                                 cid, evaluation, reply.text, visibility
                             )
+                    except UnreviewedInputs:
+                        raise
                     except Exception as exc:
                         log.warning(
                             "interjection review failed conversation=%d error=%s",

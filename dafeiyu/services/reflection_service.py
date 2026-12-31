@@ -7,6 +7,7 @@ import time
 from datetime import date, timedelta
 
 from dafeiyu.domain.reflection import PROMPT, Changes, Hints, apply_changes, encode
+from dafeiyu.integrations.feishu_client import UnreviewedInputs
 from dafeiyu.repositories.creation_repo import group_context, record_creations
 from dafeiyu.repositories.reflection_repo import ReflectionRepository
 from dafeiyu.runtime import metrics
@@ -35,6 +36,21 @@ class ReflectionService:
         if not task or task.done():
             self.tasks[cid] = runtime.spawn(self.run(cid, now, independent=True))
 
+    async def _with_review_wait(self, cid, stage, operation, *args, **kwargs):
+        # Retry only the blocked step, never the budget reservation or model call as a unit.
+        for delay in (0.25, 0.5, 1.0):
+            try:
+                return await operation(*args, **kwargs)
+            except UnreviewedInputs:
+                metrics.info(
+                    "reflection waiting conversation=%d stage=%s reason=unreviewed_inputs delay=%s",
+                    cid,
+                    stage,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+        return await operation(*args, **kwargs)
+
     async def run(self, cid, now=None, *, independent=False):
         if not self.enabled or (self.config.daily_life_enabled and not independent):
             return False
@@ -53,12 +69,21 @@ class ReflectionService:
                 await self.observer.flush_observer_buffer(cid)
                 if self.observer.runtime.input_pending(cid):
                     return False
-                job = await asyncio.to_thread(self.repo.begin, cid, cycle, day, ts, opts)
+                job = await self._with_review_wait(
+                    cid, "begin", asyncio.to_thread, self.repo.begin, cid, cycle, day, ts, opts
+                )
                 if not job:
                     return False
                 started = time.monotonic()
                 prompt, payload, events, done = await asyncio.to_thread(self._prepare, cid, job)
-                await self.observer.message_repo.check_inputs(cid, job["visibility"], public=True)
+                await self._with_review_wait(
+                    cid,
+                    "before_model",
+                    self.observer.message_repo.check_inputs,
+                    cid,
+                    job["visibility"],
+                    public=True,
+                )
                 raw = await asyncio.wait_for(
                     self.llm.chat_json(
                         [
@@ -82,7 +107,10 @@ class ReflectionService:
                     self.config.proactive_tz_offset_hours,
                 )
                 finished = time.time() if now is None else now
-                await asyncio.to_thread(
+                await self._with_review_wait(
+                    cid,
+                    "checkpoint",
+                    asyncio.to_thread,
                     self.repo.checkpoint,
                     cid,
                     job,
@@ -102,6 +130,9 @@ class ReflectionService:
                     1000 * (time.monotonic() - started),
                 )
                 return done
+            except UnreviewedInputs:
+                metrics.info("reflection deferred conversation=%d reason=unreviewed_inputs", cid)
+                return False
             except Exception as exc:
                 log.warning("reflection failed conversation=%d error=%s", cid, type(exc).__name__)
                 return False

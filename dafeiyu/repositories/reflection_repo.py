@@ -4,6 +4,7 @@ import json
 import time
 
 from dafeiyu.domain.reflection import active, encode
+from dafeiyu.integrations.feishu_client import UnreviewedInputs
 from dafeiyu.repositories.conversation_repo import active_group
 from dafeiyu.repositories.sqlite import Database
 from dafeiyu.repositories.visibility import (
@@ -65,8 +66,10 @@ class ReflectionRepository:
         key = f"reflection_job:{cid}"
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if not active_group(conn, cid) or publication_blocked(conn, cid):
+            if not active_group(conn, cid):
                 return None
+            if publication_blocked(conn, cid):
+                raise UnreviewedInputs("unreviewed inputs")
             state = read(conn, f"reflection:{cid}")
             job = read(conn, key)
             if not job:
@@ -111,13 +114,14 @@ class ReflectionRepository:
             state = read(conn, f"reflection:{cid}")
             if (
                 not active_group(conn, cid)
-                or publication_blocked(conn, cid)
                 or job.get("visibility", 0) != revision(conn, cid)
                 or not current
                 or any(current[k] != job[k] for k in ("cycle", "step", "calls", "day", "until"))
                 or state.get("version", 0) != job["version"]
             ):
                 raise ValueError("stale reflection")
+            if publication_blocked(conn, cid):
+                raise UnreviewedInputs("unreviewed inputs")
             if not done:
                 job.update(step=job["step"] + 1, retry=0)
                 write(conn, key, job)

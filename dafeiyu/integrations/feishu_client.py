@@ -25,6 +25,10 @@ class DeliveryRejected(RuntimeError):
     """A send was stopped locally or explicitly rejected, with no delivery."""
 
 
+class UnreviewedInputs(DeliveryRejected):
+    """A group message is still awaiting the contribution withdrawal check."""
+
+
 def receipt_id(value: object) -> str:
     """An incomplete success response is ambiguous. It must not authorize a retry."""
     if not isinstance(value, str) or not value.strip():

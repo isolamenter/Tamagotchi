@@ -65,6 +65,78 @@ class ReflectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.s.run(self.cid, NOW))
         return self.s.repo.current(self.cid)["items"][0]["id"]
 
+    def pending_text(self, reviewed=False):
+        with self.c.db.connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO sys_cache(key,val) VALUES('inbox:test',?)",
+                (
+                    encode(
+                        dict(
+                            message=dict(chat_id="chat-fixture", message_type="text"),
+                            reviewed=reviewed,
+                        )
+                    ),
+                ),
+            )
+
+    async def test_reflection_waits_before_model_and_checkpoint_without_rebilling(self):
+        await self.add()
+        prepare = self.s._prepare
+
+        def prepare_with_input(*args):
+            self.pending_text()
+            return prepare(*args)
+
+        async def respond(*args, **kwargs):
+            self.pending_text()
+            return EMPTY
+
+        with (
+            patch.object(self.s, "_prepare", side_effect=prepare_with_input),
+            patch.object(self.llm, "chat_json", side_effect=respond) as model,
+            patch("asyncio.sleep", side_effect=lambda delay: self.pending_text(True)) as wait,
+            self.assertLogs("dafeiyu", level="INFO") as logs,
+        ):
+            self.assertTrue(await self.s.run(self.cid, NOW))
+        self.assertEqual(wait.await_count, 2)
+        model.assert_awaited_once()
+        budget = json.loads(await self.c.system_repo.get_sys_cache(f"life_budget:{self.cid}"))
+        self.assertEqual(budget["calls"], 1)
+        self.assertTrue(all(r.levelname == "INFO" for r in logs.records))
+        self.assertIn("stage=before_model", str(logs.output))
+        self.assertIn("stage=checkpoint", str(logs.output))
+
+    async def test_pending_review_is_bounded_and_does_not_bypass_withdrawal(self):
+        await self.add()
+        self.pending_text()
+        with patch("asyncio.sleep") as wait, self.assertLogs("dafeiyu", level="INFO") as logs:
+            self.assertFalse(await self.s.run(self.cid, NOW))
+        self.assertEqual(wait.await_count, 3)
+        self.assertIn("reflection deferred", str(logs.output))
+        self.assertFalse(self.llm.calls)
+        self.assertEqual(self.s.repo.current(self.cid), {})
+        with self.assertRaisesRegex(DeliveryRejected, "visibility changed"):
+            await self.c.message_repo.check_inputs(self.cid, 1, public=True)
+
+    async def test_pending_review_cancels_interjection_before_or_after_decision(self):
+        auto = self.c.services.autonomous
+        await self.add(source="observer", is_observer=True)
+        self.pending_text()
+        with (
+            patch("time.time", return_value=NOW),
+            patch.object(auto.scheduled, "maybe_publish", return_value=(False, False)),
+            self.assertLogs("dafeiyu", level="INFO") as logs,
+        ):
+            self.assertFalse(await auto.maybe_interject(self.cid, "chat-fixture"))
+            self.assertFalse(self.llm.calls)
+            with patch.object(auto, "evaluate_proactive_speaking") as evaluate:
+                evaluate.return_value.choice.action = "reply"
+                self.assertFalse(await auto.maybe_interject(self.cid, "chat-fixture"))
+                evaluate.assert_awaited_once()
+        self.assertEqual(str(logs.output).count("reason=unreviewed_inputs"), 2)
+        self.assertTrue(all(r.levelname == "INFO" for r in logs.records))
+        self.assertFalse(self.c.feishu.calls)
+
     async def test_sol_routing(self):
         client = LLMClient.__new__(LLMClient)
         client.config = replace(self.s.config, reply_reasoning_effort="low")
