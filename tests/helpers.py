@@ -65,9 +65,13 @@ def dialogue_decision(
     answered=False,
     need_memory=True,
     need_web_search=False,
+    changes=(),
+    need_evidence=False,
 ):
     return json.dumps(
         dict(
+            changes=list(changes),
+            need_evidence=need_evidence,
             subject_ids=list(subjects),
             ambiguous=ambiguous,
             intent=intent,

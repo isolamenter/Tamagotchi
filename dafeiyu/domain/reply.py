@@ -98,6 +98,8 @@ class ConversationDecision:
     reflection: str = ""
     intentions: tuple[str, ...] = ()
     reflection_version: int | None = None
+    changes: tuple[dict, ...] = ()
+    need_evidence: bool = False
 
     def guidance(self) -> str:
         if not self.intent:

@@ -122,7 +122,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(
                     self.c.llm, "chat_json", AsyncMock(wraps=self.c.llm.chat_json)
                 ) as chat:
-                    await self.c.services.reply.handle_message_event(event("@_bot 你好", message_id=f"search-{enabled}"))
+                    await self.c.services.reply.handle_message_event(event("@_bot 今天的天气如何", message_id=f"search-{enabled}"))
                     await asyncio.gather(*self.c.runtime.background_tasks)
                     self.assertEqual(chat.await_count, 3)
                     generation = next(
@@ -343,7 +343,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.c.llm.embed_text, self.c.llm.chat_json = original
                 setattr(self.c.llm, name, hang)
                 await self.c.services.reply.handle_message_event(
-                    event("@_bot 你好", message_id=f"hung-{name}")
+                    event("@_bot 我上次说了什么", message_id=f"hung-{name}")
                 )
                 self.assertFalse(self.c.runtime.chat_lock(self.cid).locked())
                 self.assertEqual(
@@ -399,7 +399,8 @@ class DisplayNameTests(unittest.IsolatedAsyncioTestCase):
             event("@_bot 还在吗", message_id="message-2")
         )
         self.assertEqual(self.c.feishu.member_calls, ["chat-fixture"])
-        self.assertIn("[群友 小夏 @ 你]", self.prompt())
+        self.assertIn('"可用称呼":"小夏"', self.prompt())
+        self.assertNotIn("[群友 小夏 @ 你]", self.prompt())
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
         self.assertEqual({r["sender_name"] for r in rows if r["role"] == "user"}, {"小夏"})
         self.assertEqual(await self.c.services.memory.identities.aliases(self.cid), [])
@@ -410,7 +411,7 @@ class DisplayNameTests(unittest.IsolatedAsyncioTestCase):
             self.cid, "user", "早上好", sender_name="群友-lice", sender_open_id="alice"
         )
         await self.c.services.reply.handle_message_event(event("@_bot 你好"))
-        self.assertIn("[群友（名字未知） @ 你]", self.prompt())
+        self.assertIn('"可用称呼":null', self.prompt())
         self.assertNotIn("群友-", self.prompt())
         rows = await self.c.message_repo.recent_messages(self.cid, 20)
         self.assertEqual(rows[-2]["sender_name"], "")
@@ -447,7 +448,7 @@ class DisplayNameTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await incoming.name_refreshes["chat-fixture"]
         await self.c.services.reply.generate(self.cid, [item], set())
-        self.assertIn('"展示名":"小夏"', self.prompt())
+        self.assertIn('"可用称呼":"小夏"', self.prompt())
         self.assertEqual(await incoming.display_name("chat-fixture", "alice"), "小夏")
         lookup.assert_awaited_once()
 
@@ -496,7 +497,7 @@ class DisplayNameTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertTrue(cancelled.is_set())
         self.assertEqual(self.c.feishu.calls[-1][0], "reply")
-        self.assertIn("名字未知", self.prompt())
+        self.assertIn('"可用称呼":null', self.prompt())
         # The short retry cooldown prevents a lookup on every message.
         self.c.feishu.chat_member_names = AsyncMock(side_effect=AssertionError("cache miss"))
         await self.c.services.reply.handle_message_event(event("@_bot 再来", message_id="second"))
@@ -579,7 +580,7 @@ class ProcessingFeedbackTests(unittest.IsolatedAsyncioTestCase):
             return ConversationDecision({"resolved"}, "\n【路由】")
 
         async def recall(
-            conversation_id, *, query, subject_ids, people, identity_block, expected_revision
+            conversation_id, *, query, subject_ids, people, identity_block, expected_revision, with_evidence
         ):
             self.assertEqual(expected_revision, 0)
             self.assertIn("本轮人物对照表", identity_block)

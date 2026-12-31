@@ -145,7 +145,7 @@ class GroupAdmissionTests(unittest.IsolatedAsyncioTestCase):
             return result
 
         self.c.llm.chat_json = decide
-        await self.c.services.reply.handle_message_event(event("@_bot 你好"))
+        await self.c.services.reply.handle_message_event(event("@_bot 你还记得我吗"))
         await asyncio.gather(*self.c.runtime.background_tasks)
         self.assertEqual(len(self.c.llm.calls), 1)
         self.assertFalse(self.c.llm.chat_calls)

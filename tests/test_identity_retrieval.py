@@ -145,8 +145,8 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
             await self.c.services.reply.generate(self.cid, [item], set())
         rows = self.participant_rows()
         self.assertEqual(set(rows), {"P1", "P2"})
-        self.assertEqual(rows["P1"], {"编号": "P1", "当前发言": [1], "已确认称呼": ["小夏"]})
-        self.assertEqual(rows["P2"], {"编号": "P2", "已确认称呼": ["小林"]})
+        self.assertEqual(rows["P1"], {"编号": "P1", "当前发言": [1], "可用称呼": None})
+        self.assertEqual(rows["P2"], {"编号": "P2", "可用称呼": None})
         prompt = "\n".join(m["content"] for m in self.c.llm.chat_calls[-1])
         for text in ("【P2】我是彩虹祥子", "【P1】我是主人", "【P1】我是谁"):
             self.assertIn(text, prompt)
@@ -170,7 +170,7 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows["P3"]["当前发言"], [2])
         self.assertTrue(rows["P2"]["本轮被提及"])
         self.assertNotIn("当前发言", rows["P2"])
-        self.assertEqual(rows["P2"]["已确认称呼"], ["同名"])
+        self.assertEqual(rows["P2"]["可用称呼"], "同名")
         self.assertNotIn("PRIVATE_PROFILE", str(self.c.llm.chat_calls[-1]))
 
     async def test_grounded_pronoun_uses_recent_sender_and_mention_context(self):
@@ -232,7 +232,7 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
         second_person = second.split("【", 1)[1].split("】", 1)[0]
         self.assertNotEqual(first_person, second_person)
         self.assertIn(
-            f"【提及 小林({first_person})、小林({second_person})】", messages[-1]["content"]
+            f"【提及 {first_person}、{second_person}】", messages[-1]["content"]
         )
         self.assertIn(text, messages[-1]["content"])
         prompt = "\n".join(m["content"] for m in messages if m["role"] == "system")
@@ -283,7 +283,7 @@ class IdentityRetrievalTests(unittest.IsolatedAsyncioTestCase):
 
         async def model(messages, **kwargs):
             self.c.llm.calls.append(messages)
-            if "只做本会话人物检索路由" in messages[0]["content"]:
+            if "memory_query" in kwargs["response_schema"]["properties"]:
                 try:
                     await asyncio.sleep(60)
                 finally:

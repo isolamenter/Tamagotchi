@@ -14,6 +14,7 @@ from dafeiyu.runtime import RuntimeState
 
 log = logging.getLogger("dafeiyu")
 RECALL_MAX_CHARS = 8000
+MAX_EVIDENCE_CARDS = 4
 MEMORY_COMPRESS_JSON_SCHEMA = {
     "type": "object",
     "properties": {
@@ -120,6 +121,7 @@ class MemoryService:
         *,
         people: dict[str, str] | None = None,
         identity_block: str | None = None,
+        with_evidence: bool = False,
         expected_revision: int | None = None,
     ) -> str:
         if people is None:
@@ -151,6 +153,18 @@ class MemoryService:
         if identity_block is None and self.identities is not None:
             identity_block = await self.identities.render(conversation_id, subjects, people)
         identity = "\n" + identity_block.lstrip("\n") if identity_block else ""
+        if with_evidence:
+            matched = sorted(
+                (card for card in cards if card.get("score") and card.get("subject_ids")),
+                key=lambda c: -c["score"],
+            )
+            quotes = await self.memory_repo.short_evidence(
+                conversation_id, matched[:MAX_EVIDENCE_CARDS], expected_revision, subjects
+            )
+            cards = [
+                {**card, "excerpt": quotes[card["id"]]} if card["id"] in quotes else card
+                for card in cards
+            ]
         selected = []
         block = ""
         for card in cards:

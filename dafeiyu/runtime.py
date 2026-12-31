@@ -69,6 +69,12 @@ class RuntimeState:
 
     parents: dict[int, dict[str, str]] = field(default_factory=dict)
     last_bot_ts: dict[int, float] = field(default_factory=dict)
+    last_interjection_mid: dict[int, str] = field(default_factory=dict)
+
+    def can_answer(self, cid: int, parent: str, sent_at: float, topic_ts: float) -> bool:
+        """Without a known receipt, leave the reference judgment to the decision model."""
+        target = self.last_interjection_mid.get(cid)
+        return sent_at > topic_ts and (not parent or not target or parent == target)
 
     @contextmanager
     def parsing(self, chat_id: str):

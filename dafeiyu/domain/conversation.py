@@ -97,6 +97,7 @@ class ConversationContext:
         mentions=(),
         quoted_context: str = "",
         time_prefix: str = "",
+        numbers_only: bool = False,
     ) -> str:
         speaker = spoken_name(sender_name, sender_open_id)
         sender = f"【{prompt_person(people, sender_open_id)}】" if sender_open_id else ""
@@ -105,13 +106,15 @@ class ConversationContext:
             if open_id := mention.get("open_id"):
                 person = prompt_person(people, open_id)
                 name = spoken_name(mention.get("name", ""), open_id)
-                targets.append(f"{name}({person})" if name else person)
+                targets.append(f"{name}({person})" if name and not numbers_only else person)
         if targets:
             text = f"【提及 {'、'.join(dict.fromkeys(targets))}】{text}"
         if quoted_context:
             text = f"{quoted_context}\n{text}"
         text = time_prefix + sender + text
         speaker_label = f"群友 {speaker}" if speaker else "群友（名字未知）"
+        if numbers_only:
+            speaker_label = "群友"
         if is_observer:
             return self.config.user_wrap_observer_template.format(
                 speaker=speaker_label, user_text=text
@@ -127,6 +130,8 @@ class ConversationContext:
         system_content: str,
         history: list[dict],
         people: dict[str, str],
+        *,
+        numbers_only: bool = False,
     ) -> list[dict]:
         newest_first = range(len(history) - 1, -1, -1)
         direct = [
@@ -151,6 +156,7 @@ class ConversationContext:
                     people=labels,
                     sender_open_id=item.get("sender_open_id", ""),
                     mentions=item.get("mentions", ()),
+                    numbers_only=numbers_only,
                 )
             elif item.get("source") == "dream":
                 text = "【梦境想象】" + text

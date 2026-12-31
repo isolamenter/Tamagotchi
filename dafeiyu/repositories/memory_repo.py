@@ -9,7 +9,14 @@ from dafeiyu.config import AppConfig
 from dafeiyu.domain.memory import MemoryDomain
 from dafeiyu.repositories.conversation_repo import active_group
 from dafeiyu.repositories.sqlite import Database, run_io
-from dafeiyu.repositories.visibility import CONTEXT, MEMORY_VISIBLE, revision, visible
+from dafeiyu.repositories.visibility import (
+    CONTEXT,
+    MEMORY_VISIBLE,
+    ORIGINAL,
+    PUBLIC,
+    revision,
+    visible,
+)
 
 log = logging.getLogger("dafeiyu")
 
@@ -58,6 +65,54 @@ class MemoryRepository:
             return [{**dict(r), **self._attribution(r), "when": r["when_text"]} for r in rows]
 
         return await asyncio.to_thread(read)
+
+    async def short_evidence(self, cid, cards, expected_revision, subjects: set[str]):
+        """Only use the exact validated excerpt, never expand a summary to its whole batch."""
+
+        def read():
+            result = {}
+            with self.db.connect() as conn:
+                conn.execute("BEGIN")
+                if expected_revision is not None and expected_revision != revision(conn, cid):
+                    return {}
+                for card in cards:
+                    targets = subjects.intersection(card["subject_ids"])
+                    if not targets:
+                        continue
+                    for ref in reversed(card.get("evidence", [])):
+                        quote = ref.get("quote")
+                        if (
+                            ref.get("legacy_unverified")
+                            or ref.get("relation") not in ("self", "mention")
+                            or not isinstance(quote, str)
+                            or not quote.strip()
+                            or len(quote) > 240
+                        ):
+                            continue
+                        row = conn.execute(
+                            f"""SELECT sender_open_id,evidence_text,mentions_json FROM messages
+                            WHERE conversation_id=? AND id=? AND role='user' AND {ORIGINAL} AND {PUBLIC}
+                            AND source IN ('direct','observer','imported') AND content_kind IN ('text','post')""",
+                            (cid, ref.get("message_id")),
+                        ).fetchone()
+                        if not row:
+                            continue
+                        linked = (
+                            {row["sender_open_id"]}
+                            if ref["relation"] == "self"
+                            else {m.get("open_id") for m in json.loads(row["mentions_json"])}
+                        )
+                        if (
+                            targets.intersection(linked)
+                            and row["sender_open_id"]
+                            and row["sender_open_id"] == ref.get("reporter_id")
+                            and quote in (row["evidence_text"] or "")
+                        ):
+                            result[card["id"]] = (row["sender_open_id"], quote)
+                            break
+            return result
+
+        return await run_io(read)
 
     async def store_embeddings(self, rows: list[tuple[int, str, list[float]]]) -> None:
         def write():

@@ -55,6 +55,7 @@ class AppConfig:
     persona_visual_prompt: str
     persona_style_reinforcement: str
     system_prompt: str
+    direct_system_prompt: str
     persona_reinforcement: str
     user_wrap_template: str
     user_wrap_direct_template: str
@@ -172,7 +173,17 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     visual_chat = (persona["visual"].get("chat_summary") or persona_visual_prompt).strip()
     persona_style_prompt = "\n\n".join((persona["style"]["prompt"].strip(), visual_chat))
     persona_style_reinforcement = persona["style"]["reinforcement"].strip()
-    system_prompt = prompts["system"]["template"].format(style_prompt=persona_style_prompt)
+    system = prompts["system"]
+    system_prompt = system["template"].format(
+        style_prompt=persona_style_prompt,
+        speaker_guide=system["speakers"],
+        address_label="已确认称呼",
+    )
+    direct_system_prompt = system["template"].format(
+        style_prompt=persona_style_prompt,
+        speaker_guide=system["direct_speakers"],
+        address_label="可用称呼",
+    )
     persona_reinforcement = prompts["persona_reinforcement"]["template"].format(
         style_reinforcement=persona_style_reinforcement
     )
@@ -252,6 +263,7 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         persona_visual_prompt=persona_visual_prompt,
         persona_style_reinforcement=persona_style_reinforcement,
         system_prompt=system_prompt,
+        direct_system_prompt=direct_system_prompt,
         persona_reinforcement=persona_reinforcement,
         user_wrap_template=prompts["user_wrap"]["template"],
         user_wrap_direct_template=prompts["user_wrap"]["direct_template"],

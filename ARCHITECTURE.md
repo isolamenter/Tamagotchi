@@ -21,7 +21,7 @@
 
 ## 关键数据流
 
-1. **直接回复**：`/feishu/webhook` 验 token、可选解密、事件去重 → 后台交由 `ReplyService` → `IncomingService` 忽略 `p2p` 私聊、识别群聊 `@` 并归一化文本/图片描述 → 分会话防抖合并与 `chat_lock` 串行落库 → 并行执行一次 `DECISION_MODEL` 统一决策（人物范围、意图、回复模式、记忆检索、联网搜索门控 `need_web_search`、主动话题回应）与风格检索 → 按需召回记忆 → `CHAT_MODEL` 生成文字（仅在 `web_search_enabled && need_web_search` 时挂搜索工具）→ `DeliveryService` 发飞书并记录 → 合格单条直接回复由 `DECISION_MODEL` 选图并审核。
+1. **直接回复**：`/feishu/webhook` 验 token、可选解密、事件去重 → 后台交由 `ReplyService` → `IncomingService` 忽略 `p2p` 私聊、识别群聊 `@` 并归一化文本/图片描述 → 分会话防抖合并与 `chat_lock` 串行落库 → 风格检索与人物分支并行 → 无待办纯问候显式关闭记忆向量查询和联网，其余请求由 `DECISION_MODEL` 统一决策 → [按消息保存称呼变更](dafeiyu/repositories/address_repo.py)，按稳定身份生成可用称呼表 → 按需召回记忆和可核对的短引文 → `CHAT_MODEL` 生成文字（仅在 `web_search_enabled && need_web_search` 时挂搜索工具）→ `DeliveryService` 发飞书并记录 → 合格单条直接回复由 `DECISION_MODEL` 选图并审核。
 2. **旁听和参与判断**。已有会话的旁听消息进入缓冲，按会话串行落库，写入失败放回队首。近期互动或明确引用触发合并等待，普通周期 tick 先检查定时任务。两条路径共用会话级评估锁，`AutonomousService` 给历史消息编号并补引用，`domain/participation.py` 校验模型选择的目标、话题状态、参与方式与四维分数。回复按目标和被引用者召回记忆。独立邀请仅用获选的公开愿望和人设生成。
 3. **默认模式的记忆与定时内容**。较旧消息由 `DECISION_MODEL` 异步压缩为未归属上下文卡片；另一路每日 19:00 后先刷旁听缓冲，再按固定快照水位/长消息偏移用 `CHAT_MODEL` 同批产出身份别名、带主体/报告人/原文证据的个人卡片与当日日记草稿 → 整批校验后同事务提交 → 异步补建向量。定时梦境/日记由 `ScheduledService` 在配置窗口内独立准备并发布。
 4. **默认模式的每日反思**。周期任务独立调度 [ReflectionService](dafeiyu/services/reflection_service.py)，按群冻结双向消息区间。Sol 只输出带引用的认知变更。[领域校验](dafeiyu/domain/reflection.py) 后由 [ReflectionRepository](dafeiyu/repositories/reflection_repo.py) 在 schema 3 的 `sys_cache` 内事务切换版本。当前版、在途分段、撤回与发送结果、核对进度分别使用 `reflection`、`reflection_job`、`reflection_marks`、`reflection_checks` 加会话 ID。模型调用全局串行，不持聊天锁。直接回复和群聊参与沿用现有 Decision 请求筛选候选，聊天模型只读被选中的建议，投递服务记录实际使用的意图。反思不写人物事实、压缩进度或定时发布状态。

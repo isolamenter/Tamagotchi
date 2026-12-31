@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 
+from dafeiyu.domain.address import ADDRESS_CHANGES
 from dafeiyu.domain.conversation import prompt_person, spoken_name
 from dafeiyu.domain.reply import INTENT_GUIDANCE, REPLY_MODES, ConversationDecision
 from dafeiyu.integrations.feishu_client import DeliveryRejected
@@ -432,11 +433,21 @@ class IdentityRepository:
         prompt: str,
         pending_topic: str = "",
         hints=None,
+        address_rules=None,
         expected_revision: int | None = None,
     ) -> ConversationDecision:
         """One bounded semantic decision; no other people's facts in the input."""
         aliases = await self.aliases(cid)
         aliases = [{k: r[k] for k in ("subject_open_id", "alias", "status")} for r in aliases][:40]
+        if address_rules:
+            current_names = [
+                {"subject_open_id": oid, "alias": rule.preferred, "status": "preferred"}
+                for oid, rule in address_rules.items()
+                if rule.preferred
+                and rule.choice("")
+                and (oid in fallback or any(rule.preferred in msg["text"] for msg in current))
+            ]
+            aliases = current_names + aliases
         recent = [
             {
                 k: row.get(k, "")
@@ -497,6 +508,8 @@ class IdentityRepository:
                         "type": "object",
                         "properties": {
                             **({"reflection": hints.schema} if hints else {}),
+                            "changes": ADDRESS_CHANGES,
+                            "need_evidence": {"type": "boolean"},
                             "subject_ids": {"type": "array", "items": {"type": "string"}},
                             "ambiguous": {"type": "boolean"},
                             "intent": {"type": "string", "enum": sorted(INTENT_GUIDANCE)},
@@ -507,6 +520,8 @@ class IdentityRepository:
                             "proactive_answered": {"type": "boolean"},
                         },
                         "required": [
+                            "changes",
+                            "need_evidence",
                             "subject_ids",
                             "ambiguous",
                             "intent",
@@ -521,6 +536,10 @@ class IdentityRepository:
                 timeout=timeout,
             )
             data = json.loads(raw)
+            changes = data.pop("changes")
+            evidence = data.pop("need_evidence")
+            if type(evidence) is not bool or not isinstance(changes, list):
+                raise ValueError("invalid changes or evidence request")
             selection = data.pop("reflection", None) if hints else None
             if not isinstance(data, dict) or set(data) != {
                 "subject_ids",
@@ -554,7 +573,7 @@ class IdentityRepository:
             ambiguity = data["ambiguous"]
             if hints and not ambiguity:
                 hints.select(selection)
-            need_memory = False if ambiguity else data["need_memory"]
+            need_memory = not ambiguity and (data["need_memory"] or evidence)
             return ConversationDecision(
                 set() if ambiguity else set(ids),
                 "\n【人物指代尚不明确：不要套用其他人的个人信息，应自然询问说的是哪位。】"
@@ -566,6 +585,8 @@ class IdentityRepository:
                 bool(pending_topic and data["proactive_answered"]),
                 need_memory=need_memory,
                 need_web_search=data["need_web_search"],
+                changes=tuple(changes),
+                need_evidence=evidence and not ambiguity,
             )
         except Exception as exc:
             log.info(

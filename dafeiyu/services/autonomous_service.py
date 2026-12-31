@@ -461,6 +461,10 @@ class AutonomousService:
         invite = bool(hints and any(i["kind"] == "invite" for i in hints.items.values()))
         schema = PARTICIPATION_JSON_SCHEMA
         prompt = self.config.proactive_eval_prompt
+        rules = self.config.prompts["proactive_eval"]
+        if state["last_proactive_topic"] and not state["last_proactive_answered"]:
+            prompt += "\n" + rules["answer_rule"]
+        prompt += "\n" + rules["join_rule"]
         if hints:
             prompt += hints.instruction
             user_payload += "\nreflection=" + json.dumps(hints.payload(), ensure_ascii=False)
@@ -485,6 +489,18 @@ class AutonomousService:
         )
         data = json.loads(raw)
         choice = decide(data, rows, fresh_ids, self.speak_threshold(state, now), invite=invite)
+        if choice.answered and not any(
+            r["role"] == "user"
+            and self.runtime.can_answer(
+                cid,
+                r.get("parent_id")
+                or self.runtime.parents.get(cid, {}).get(r.get("source_message_id"), ""),
+                r["ts"],
+                state["last_proactive_ts"],
+            )
+            for r in fresh
+        ):
+            choice = replace(choice, answered=False)
         if hints and not self.runtime.input_pending(cid):
             hints.select(data.get("reflection"))
             subjects = {r.get("sender_open_id") for r in choice.targets}

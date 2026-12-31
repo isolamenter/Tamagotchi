@@ -270,14 +270,13 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
             "meme_evidence": "你好",
         }
         self.c.llm.chat_json.side_effect = [
-            dialogue_decision(["alice"]),
             json.dumps(reply),
             meme_selection("hello", "你好"),
         ]
         await self.c.services.reply.handle_message_event(event("@_bot 你好"))
         await asyncio.gather(*self.c.runtime.background_tasks)
-        self.assertEqual(self.c.llm.chat_json.await_count, 3)
-        payload = json.loads(self.c.llm.chat_json.call_args_list[2].args[0][1]["content"])
+        self.assertEqual(self.c.llm.chat_json.await_count, 2)
+        payload = json.loads(self.c.llm.chat_json.call_args_list[1].args[0][1]["content"])
         self.assertEqual(payload["final_reply"], reply["reply"])
         self.assertEqual(self.image_count(), 1)
 
@@ -333,7 +332,7 @@ class MemeDeliveryTests(unittest.IsolatedAsyncioTestCase):
             nonlocal generated
             if "梗图选择与语境审核员" in messages[0]["content"]:
                 return APPROVED
-            if "只做本会话人物检索路由" in messages[0]["content"]:
+            if "memory_query" in kwargs["response_schema"]["properties"]:
                 return dialogue_decision(["alice"])
             generated += 1
             if generated == 1:

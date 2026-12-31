@@ -79,6 +79,9 @@ class MemoryDomain:
             }
             if subjects and card.get("reporter_ids"):
                 meta["reporter_ids"] = [prompt_person(people, oid) for oid in card["reporter_ids"]]
+            if excerpt := card.get("excerpt"):
+                reporter, quote = excerpt
+                meta["原文片段"] = {"发言人": prompt_person(people, reporter), "原文": quote}
             line += " " + json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
             lines.append(line)
         return self.config.recall_header + "\n".join(lines)

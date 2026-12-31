@@ -459,6 +459,10 @@ class DeliveryService:
         )
         self.runtime.last_bot_ts[conversation_id] = state["last_reply_ts"]
         self.runtime.remember_parent(conversation_id, source_message_id, reply_to)
+        if source == "proactive":
+            self.runtime.last_interjection_mid[conversation_id] = source_message_id
+        elif source in {"diary", "dream"}:
+            self.runtime.last_interjection_mid.pop(conversation_id, None)
         if source == "direct" and proactive_answered:
             self.runtime.stats(conversation_id).record_answer(
                 conversation_id, state["last_proactive_ts"]

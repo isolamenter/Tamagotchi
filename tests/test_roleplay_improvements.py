@@ -143,7 +143,7 @@ class RoleplayImprovementTests(unittest.IsolatedAsyncioTestCase):
         ev["message"]["parent_id"] = "parent-msg-1"
         await self.c.services.reply.handle_message_event(ev)
         user_turn = self.c.llm.chat_calls[-1][-1]["content"]
-        self.assertIn("【引用 阿青 之前的消息：周末打算去吃寿喜烧】", user_turn)
+        self.assertIn("【引用 P2 之前的消息：周末打算去吃寿喜烧】", user_turn)
         rows = await self.c.message_repo.recent_messages(self.cid, 10)
         child = next(r for r in rows if r["source_message_id"] == "child-msg-1")
         self.assertEqual(child["evidence_text"], "这个靠谱吗？")
